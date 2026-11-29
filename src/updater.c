@@ -65,9 +65,13 @@ void updater_set_prog(const char *name)
 
 static int g_quiet;
 
+static int g_last_tls_err;
+
 static void tls_error(const char *what, int ret)
 {
     char msg[256];
+
+    g_last_tls_err = ret;
     if (g_quiet)
         return;
     mbedtls_strerror(ret, msg, sizeof msg);
@@ -1177,6 +1181,8 @@ static const node_t g_nodes[] = {
 #define NODE_LABEL_W 16
 
 static int g_node_ms[NT_NODES];
+static int g_node_kind[NT_NODES];          /* 0 通，1 连不上，2 TLS 握手失败 */
+static int g_node_err[NT_NODES];           /* TLS 错误码 */
 static int g_node = 0;                     /* 本次运行选中的节点 */
 
 static const char *node_probe_url(int i)
@@ -1195,10 +1201,16 @@ static int probe_node(int i)
     double t0 = now_sec();
     conn_t c;
     g_quiet = 1;
+    g_last_tls_err = 0;
     int rc = conn_open(&c, host, port[0] ? port : "443");
     g_quiet = 0;
-    if (rc != 0)
+    if (rc != 0) {
+        g_node_kind[i] = g_last_tls_err ? 2 : 1;
+        g_node_err[i]  = g_last_tls_err;
         return -1;
+    }
+    g_node_kind[i] = 0;
+    g_node_err[i]  = 0;
     conn_close(&c);
 
     return (int)((now_sec() - t0) * 1000.0 + 0.5);
@@ -1259,23 +1271,28 @@ static void nodes_probe_all(void)
 static void nodes_print(void)
 {
     for (int i = 0; i < NT_NODES; i++) {
-        char plain[24];
+        char plain[32];
         const char *color = "";
 
         if (g_node_ms[i] > 0) {
             snprintf(plain, sizeof plain, "%d ms", g_node_ms[i]);
             color = g_node_ms[i] <= 120 ? ui_c(UI_GRN) : "";
-        } else if (g_node_ms[i] == -1) {
-            snprintf(plain, sizeof plain, "不通");
+        } else if (g_node_kind[i] == 2) {
+            snprintf(plain, sizeof plain, "不通  TLS -0x%04x",
+                     (unsigned)-g_node_err[i]);
+            color = ui_c(UI_RED);
+        } else if (g_node_kind[i] == 1) {
+            snprintf(plain, sizeof plain, "不通  连不上");
             color = ui_c(UI_RED);
         } else {
             snprintf(plain, sizeof plain, "?");
+            color = ui_c(UI_DIM);
         }
 
         printf("  %s%d%s  ", ui_c(UI_CYA), i + 1, ui_c(UI_RST));
         ui_pad(g_nodes[i].name, NODE_LABEL_W);
 
-        for (int k = ui_w(plain); k < 8; k++)
+        for (int k = ui_w(plain); k < 16; k++)
             putchar(' ');
         printf("%s%s%s\n", color, plain, ui_c(UI_RST));
     }

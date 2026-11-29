@@ -69,6 +69,11 @@ for ABI in $ABIS; do
     printf '  %-12s %7s B  %s\n' "$ABI" "$(wc -c < "$SRC" | tr -d ' ')" "$SUM"
 done
 
+if [ -f notice.txt ]; then
+    cp notice.txt dist/notice.txt
+    echo "公告 dist/notice.txt   $(wc -c < notice.txt | tr -d ' ') B"
+fi
+
 echo
 echo "清单 dist/latest.txt:"
 sed 's/^/  /' "$MANIFEST"
