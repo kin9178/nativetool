@@ -8,8 +8,6 @@
 #
 # 产出 dist/:
 #   nativetool-arm64-v8a        二进制（上传到 Release）
-#   nativetool-armeabi-v7a
-#   nativetool-x86_64
 #   latest.txt                  清单（也上传到 Release，名字固定为 latest.txt）
 #
 set -euo pipefail
@@ -24,7 +22,7 @@ if [ -z "$REPO" ]; then
 fi
 
 NAME="${NAME:-nativetool}"
-ABIS="${ABIS:-arm64-v8a armeabi-v7a x86_64}"
+ABIS="${ABIS:-arm64-v8a}"
 VERSION="$(sed -n 's/^#define NT_VERSION "\(.*\)"/\1/p' src/version.h | head -n1)"
 TAG="${TAG:-v$VERSION}"
 

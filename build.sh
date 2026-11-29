@@ -19,7 +19,7 @@ NAME="${NAME:-nativetool}"
 SRC="${SRC:-src/main.c}"
 OUT="${OUT:-build}"
 API="${API:-21}"
-ABIS="${ABIS:-arm64-v8a armeabi-v7a x86_64}"
+ABIS="${ABIS:-arm64-v8a}"
 STATIC="${STATIC:-0}"
 WITH_UPDATE="${WITH_UPDATE:-1}"
 

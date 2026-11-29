@@ -7,9 +7,8 @@
 
 | 产物 | 大小 | 说明 |
 | --- | --- | --- |
-| `build/arm64-v8a/nativetool` | ~570 KB | 动态链接 bionic，内置 mbedTLS（更新用） |
-| `build/armeabi-v7a/nativetool` | ~540 KB | 同上，32 位 |
-| `build/x86_64/nativetool` | ~580 KB | 模拟器 |
+| `build/arm64-v8a/nativetool` | 580904 B | 动态链接 bionic，内置 mbedTLS（更新用）—— **默认只编这一个** |
+| 其它 ABI | 523680 / 598416 B | 32 位真机 / 模拟器，需要时用 `ABIS=...` 显式指定 |
 | `WITH_UPDATE=0` 编出来的版本 | ~10 KB | 只保留 info / cat / ls / sleep |
 | `STATIC=1` 编出来的版本 | ~1.1 MB | 完全静态，无 interpreter、无 NEEDED |
 
@@ -31,9 +30,9 @@ android-elf/
 ## 构建
 
 ```bash
-./build.sh                        # 三个 ABI，带更新功能
-WITH_UPDATE=0 ./build.sh          # 10KB 精简版
-ABIS="arm64-v8a" ./build.sh       # 只编一个
+./build.sh                             # 只编 arm64-v8a，带更新功能
+WITH_UPDATE=0 ./build.sh               # 10KB 精简版
+ABIS="armeabi-v7a x86_64" ./build.sh   # 需要其它 ABI 时显式列出
 STATIC=1 ./build.sh               # 静态链接
 ```
 
@@ -82,13 +81,9 @@ https://github.com/<owner>/<repo>/releases/latest/download/<asset>
 版本信息和下载地址放在一个纯文本里，随 Release 一起上传，文件名固定为 `latest.txt`：
 
 ```
-version=1.1.0
+version=1.1.1
 arm64-v8a.url=https://github.com/you/repo/releases/latest/download/nativetool-arm64-v8a
-arm64-v8a.sha256=3f9c...（64 位）
-armeabi-v7a.url=https://github.com/you/repo/releases/latest/download/nativetool-armeabi-v7a
-armeabi-v7a.sha256=...
-x86_64.url=...
-x86_64.sha256=...
+arm64-v8a.sha256=3f9c...（64 位十六进制）
 ```
 
 用纯文本而不是 JSON，是因为 ELF 里解析 JSON 要额外依赖，`key=value` 用 `strstr` 就够，shell 里 `sed` 也能读。

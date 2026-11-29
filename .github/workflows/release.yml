@@ -1,6 +1,6 @@
 name: release
 
-# push 一个 tag（例如 v1.1.1）就自动：编译三个 ABI → 生成清单 → 发布 Release。
+# push 一个 tag（例如 v1.1.2）就自动：编译 arm64-v8a → 生成清单 → 发布 Release。
 # 仓库设置里把 Workflow permissions 设为 "Read and write"。
 on:
   push:
