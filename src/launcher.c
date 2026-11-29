@@ -255,9 +255,9 @@ static void notice_box(const char *txt, size_t nlen, const char *tag)
     while (nlen > 0 && (txt[nlen - 1] == '\n' || txt[nlen - 1] == '\r')) nlen--;
     if (nlen == 0) return;
 
-    printf("\n  ┌─ 公告");
+    printf("\n  ┌─ 免责声明");
     if (tag && tag[0]) printf("（%s）", tag);
-    printf(" ────────────────────────────\n");
+    printf(" ─────────────────────────\n");
     size_t start = 0;
     while (start < nlen) {
         size_t end = start;
@@ -349,7 +349,9 @@ static int run_bundle(bundle_t *b, int argc, char **argv)
     unsigned char *plain = NULL;
     size_t plen = 0;
     if (decode(b->payload, b->plen, &plain, &plen) != 0) {
-        printf("  ! 解不开本体（密钥不匹配或包坏了）\n");
+        const unsigned char *q = b->payload;
+        printf("  ! 解不开本体：%zu 字节，开头 %02x %02x %02x %02x（应为 7f 45 4c 46）\n",
+               b->plen, q[0], q[1], q[2], q[3]);
         return -1;
     }
     if (b->psha[0]) {
