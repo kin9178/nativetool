@@ -27,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.2.1"
+#define NT_LAUNCHER_VERSION "1.2.2"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -283,6 +283,21 @@ static int load_from_disk(char *want, size_t wn, unsigned char **buf, size_t *le
     return rc;
 }
 
+/* 下载到内存并解密成可执行明文（云模式） */
+static int load_from_mem(const char *url, const char *sha,
+                         unsigned char **buf, size_t *len)
+{
+    unsigned char *raw = NULL;
+    size_t rawlen = 0;
+
+    if (nt_download_to_mem(url, sha, &raw, &rawlen) != 0)
+        return -1;
+
+    int rc = decode(raw, rawlen, buf, len);
+    free(raw);
+    return rc;
+}
+
 /* 内存里的 ELF 直接执行：memfd + /proc/self/fd/N */
 static int exec_mem(const unsigned char *buf, size_t len, char **argv)
 {
@@ -447,8 +462,9 @@ int main(int argc, char **argv)
         if (mode == NT_MODE_CLOUD) {
             printf("  云取本体 %s（不落地）...\n", want[0] ? want : "?");
             fflush(stdout);
-            if (nt_download_to_mem(url, sha, &buf, &len) != 0) {
+            if (load_from_mem(url, sha, &buf, &len) != 0) {
                 free(mb);
+                fprintf(stderr, "%s: 云端本体下载/解密失败\n", g_prog);
                 return 1;
             }
             have = 1;
@@ -470,8 +486,9 @@ int main(int argc, char **argv)
                 if (!have) {
                     mode = NT_MODE_CLOUD;
                     printf("  云取本体 %s（不落地）...\n", want[0] ? want : "?");
-                    if (nt_download_to_mem(url, sha, &buf, &len) != 0) {
+                    if (load_from_mem(url, sha, &buf, &len) != 0) {
                         free(mb);
+                        fprintf(stderr, "%s: 云端本体下载/解密失败\n", g_prog);
                         return 1;
                     }
                     have = 1;
