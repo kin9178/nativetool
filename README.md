@@ -178,6 +178,19 @@ NATIVETOOL_MANIFEST=https://... sh update.sh
 
 `update --check` 只比对版本不下载，适合放进定时任务。
 
+## 公告系统
+
+仓库根目录放一个 `notice.txt`，`tools/make-release.sh` 会把它一起放进 `dist/`，
+CI 发版时随 Release 上传。设备上：
+
+- **引导器启动时**从更新源取 `notice.txt` 打印一次（清单文件同目录），
+  取不到就用上次的缓存 `.nativetool/notice.txt`；缓存也没有就跳过
+- **本体菜单按 5** 随时再看一次
+- 不想看：`NT_NO_NOTICE=1 nativetool`
+
+改公告不需要重新编译，改 `notice.txt` → 提交 → 等 CI → 下次启动就是新内容。
+公告纯文本，不支持颜色和格式，太长会被截断显示。
+
 ## 国内网络：换镜像
 
 直连 `github.com` 在国内经常不通。设备上进菜单按 **4（更新源）** 选镜像，

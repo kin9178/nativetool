@@ -1188,6 +1188,25 @@ char *nt_fetch_text(const char *url)
     return mb.data;
 }
 
+/* 公告：清单同目录下的 notice.txt */
+char *nt_fetch_notice(void)
+{
+    char url[768];
+    const char *m = nt_manifest_url();
+    char *slash;
+
+    if (!m || !*m || strlen(m) + 16 >= sizeof url)
+        return NULL;
+
+    snprintf(url, sizeof url, "%s", m);
+    slash = strrchr(url, '/');
+    if (!slash)
+        return NULL;
+    snprintf(slash + 1, sizeof url - (size_t)(slash + 1 - url),
+             "notice.txt");
+    return nt_fetch_text(url);
+}
+
 int nt_download_verify_raw(const char *url, const char *dest, const char *expect_sha)
 {
     return download_verify_ex(url, dest, expect_sha, 0);

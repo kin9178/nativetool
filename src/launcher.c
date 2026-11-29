@@ -27,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.2.2"
+#define NT_LAUNCHER_VERSION "1.3.0"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -35,6 +35,7 @@ static const char *g_prog = "nativetool";
 static char g_state[1200];
 static char g_payload[1400];
 static char g_pver[1400];
+static char g_notice[1440];
 
 /* ------------------------------------------------------------------ */
 
@@ -111,6 +112,7 @@ static void setup_paths(const char *dir)
     snprintf(g_state, sizeof g_state, "%s/" NT_STATE_DIR, dir);
     snprintf(g_payload, sizeof g_payload, "%s/%s", g_state, NT_PAYLOAD_NAME);
     snprintf(g_pver, sizeof g_pver, "%s/payload.version", g_state);
+    snprintf(g_notice, sizeof g_notice, "%s/notice.txt", g_state);
 }
 
 /* ------------------------------------------------------------------ */
@@ -351,6 +353,62 @@ static char **build_argv(int argc, char **argv)
     return nargv;
 }
 
+/* 启动前打一次公告；取不到就用上次缓存 */
+static void show_notice(void)
+{
+    char *txt = NULL;
+    int cached = 0;
+
+    if (getenv("NT_NO_NOTICE"))
+        return;
+
+    txt = nt_fetch_notice();
+    if (txt && !*txt) {
+        free(txt);
+        txt = NULL;
+    }
+
+    if (!txt && file_exists(g_notice)) {
+        FILE *f = fopen(g_notice, "rb");
+        if (f) {
+            char buf[4096];
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            txt = strdup(buf);
+            if (txt)
+                cached = 1;
+        }
+    }
+
+    if (!txt)
+        return;
+
+    if (!cached) {
+        FILE *f = fopen(g_notice, "wb");
+        if (f) {
+            fwrite(txt, 1, strlen(txt), f);
+            fclose(f);
+            chmod(g_notice, 0600);
+        }
+    }
+    if (file_exists(g_notice))
+        setenv("NATIVETOOL_NOTICE", g_notice, 1);
+
+    printf("\n┌─ 公告%s\n", cached ? "（离线缓存）" : "");
+    for (const char *p2 = txt; *p2; ) {
+        const char *nl = strchr(p2, '\n');
+        int n = nl ? (int)(nl - p2) : (int)strlen(p2);
+        printf("│ %.*s\n", n, p2);
+        if (!nl)
+            break;
+        p2 = nl + 1;
+    }
+    printf("└─\n");
+    fflush(stdout);
+    free(txt);
+}
+
 static void print_version(int mode)
 {
     char have[64] = "（无）";
@@ -510,6 +568,8 @@ int main(int argc, char **argv)
         free(buf);
         return 0;
     }
+
+    show_notice();
 
     char **nargv = build_argv(argc, argv);
     if (!nargv) {

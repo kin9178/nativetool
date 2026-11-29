@@ -37,6 +37,9 @@ int nt_manifest_get(const char *text, const char *key, char *out, size_t cap);
 /* 取一个 URL 的正文，返回 malloc 的字符串（调用方 free），失败 NULL */
 char *nt_fetch_text(const char *url);
 
+/* 取公告（清单同目录的 notice.txt），用完 free() */
+char *nt_fetch_notice(void);
+
 /* 下载 + 校验 sha256 + 校验 ELF + 写文件，成功返回 0 */
 int nt_download_verify(const char *url, const char *dest, const char *expect_sha);
 

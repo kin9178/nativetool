@@ -192,6 +192,33 @@ static void usage(void)
 }
 
 /* 不带参数时进入这个菜单：不用记命令，输入数字即可。 */
+static void cmd_notice(void)
+{
+    const char *cache = getenv("NATIVETOOL_NOTICE");
+
+    printf("\n");
+    if (cache) {
+        FILE *f = fopen(cache, "rb");
+        if (f) {
+            char buf[4096];
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            printf("── 公告 ──\n%s\n──────────\n", buf);
+            return;
+        }
+    }
+#ifndef NT_PAYLOAD
+    char *txt = nt_fetch_notice();
+    if (txt) {
+        printf("── 公告 ──\n%s\n──────────\n", txt);
+        free(txt);
+        return;
+    }
+#endif
+    printf("  没有公告（引导器启动时会把它取下来）\n");
+}
+
 static int cmd_menu(void)
 {
     char line[64];
@@ -208,6 +235,7 @@ static int cmd_menu(void)
 #ifndef NT_PAYLOAD
         printf("  4  更新源（直连 / 国内镜像）\n");
 #endif
+        printf("  5  查看公告\n");
         printf("  0  退出\n");
         printf("  请输入数字后回车（直接回车 = 1）: ");
         fflush(stdout);
@@ -231,6 +259,8 @@ static int cmd_menu(void)
         } else if (c == '4' || c == 's') {
             cmd_source();
 #endif
+        } else if (c == '5' || c == 'n') {
+            cmd_notice();
         } else if (c == '0' || c == 'q' || c == 'Q') {
             return 0;
         } else {
