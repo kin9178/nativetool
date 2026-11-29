@@ -2,6 +2,7 @@
 chcp 65001 >nul
 setlocal
 
+rem 找到 adb
 set "ADB=adb"
 where adb >nul 2>nul
 if errorlevel 1 (
@@ -10,52 +11,39 @@ if errorlevel 1 (
   ) else if exist "%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe" (
     set "ADB=%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"
   ) else (
-    echo 找不到 adb。
+    echo 找不到 adb，请把 platform-tools 加进 PATH 或改这个脚本。
     pause
     exit /b 1
   )
 )
 
-set "LAUNCHER=build\arm64-v8a\nativetool"
-if not exist "%LAUNCHER%" set "LAUNCHER=dist\nativetool"
+set "BIN=build\arm64-v8a\nativetool"
+if not exist "%BIN%" set "BIN=dist\nativetool-arm64-v8a"
+if not exist "%BIN%" (
+  echo 没找到编译好的 arm64-v8a 程序，先跑 build.sh
+  pause
+  exit /b 1
+)
 
-echo === 1. 推送引导器 ===
-"%ADB%" push "%LAUNCHER%" /data/local/tmp/nativetool || goto :fail
+echo 推送 %BIN% ...
+"%ADB%" push "%BIN%" /data/local/tmp/nativetool || goto :fail
 "%ADB%" shell chmod 755 /data/local/tmp/nativetool || goto :fail
 
 echo.
-echo === 2. 清空 .nativetool（模拟全新安装）===
-"%ADB%" shell rm -rf /data/local/tmp/.nativetool
-
+echo [1] 当前版本
+"%ADB%" shell /data/local/tmp/nativetool version
 echo.
-echo === 3. 先看版本：应该显示「本体（未安装）」 ===
-"%ADB%" shell /data/local/tmp/nativetool --version
-
+echo [2] 检查并安装更新（进度条会在这步动）
+"%ADB%" shell /data/local/tmp/nativetool update
 echo.
-echo === 4. 只更新不启动（公告 → 测速 → 下载 → 存成单文件）===
-"%ADB%" shell /data/local/tmp/nativetool --update
-
+echo [3] 更新后版本（应该和网上 release 一致）
+"%ADB%" shell /data/local/tmp/nativetool version
 echo.
-echo === 5. 看看 .nativetool 里有什么 ===
-"%ADB%" shell ls -la /data/local/tmp/.nativetool
-
-echo.
-echo === 6. 单文件头部（应有 payload.version / payload.len）===
-"%ADB%" shell head -6 /data/local/tmp/.nativetool/state
-
-echo.
-echo === 7. 密文不是 ELF：前 4 字节不应是 7f 45 4c 46 ===
-"%ADB%" shell head -c 4 /data/local/tmp/.nativetool/state
-echo.
-
-echo.
-echo === 8. 正式启动（应直接进本体菜单）===
+echo [4] 进菜单（按 0 退出）
 "%ADB%" shell -t /data/local/tmp/nativetool
-
 pause
 exit /b 0
 
 :fail
-echo 出错了。
+echo 出错了，检查手机是否连上、是否允许 USB 调试。
 pause
-exit /b 1

@@ -25,10 +25,7 @@
 #include <sys/system_properties.h>
 #endif
 
-/* 编成"本体"（TARGET=payload）时不带更新代码：更新交给引导器。 */
-#ifndef NT_PAYLOAD
 #include "updater.h"
-#endif
 #include "version.h"
 
 static const char *g_self = "nativetool";
@@ -176,47 +173,66 @@ static int cmd_sleep(const char *arg)
 
 static void usage(void)
 {
-    printf("用法: %s <命令> [参数]\n\n", g_self);
+    printf("用法: %s [命令] [参数]\n\n", g_self);
+    printf("不带参数启动：公告 → 测速选节点 → 检查更新 → 菜单\n\n");
     printf("命令:\n");
-    printf("  info              打印内核 / 设备 / 进程信息（默认）\n");
-    printf("  cat <文件>        按字节输出文件内容\n");
-    printf("  ls [目录]         列出目录（默认当前目录）\n");
+    printf("  info              设备 / 进程信息\n");
+    printf("  update [--check]  检查并更新自己（--force 强制重下）\n");
+    printf("  nodes             下载节点（带测速）\n");
+    printf("  cat <文件>        按字节输出文件\n");
+    printf("  ls [目录]         列目录\n");
     printf("  sleep <秒>        休眠\n");
-#ifndef NT_PAYLOAD
-    printf("  update [选项]     从 GitHub 检查并自更新（--check / --force）\n");
-    printf("  source            切换更新源（直连 / 国内镜像）\n");
-#endif
     printf("  version           版本号\n");
-    printf("  help              本帮助\n\n");
-    printf("示例: %s info\n", g_self);
+    printf("  help              本帮助\n");
 }
 
-/* 不带参数时进入这个菜单：不用记命令，输入数字即可。 */
-static void cmd_notice(void)
-{
-    const char *cache = getenv("NATIVETOOL_NOTICE");
+/* ------------------------------------------------------------------ */
+/* 启动流程                                                            */
 
-    printf("\n");
-    if (cache) {
-        FILE *f = fopen(cache, "rb");
-        if (f) {
-            char buf[4096];
-            size_t n = fread(buf, 1, sizeof buf - 1, f);
-            fclose(f);
-            buf[n] = 0;
-            printf("── 公告 ──\n%s\n──────────\n", buf);
-            return;
-        }
-    }
-#ifndef NT_PAYLOAD
+static void banner(void)
+{
+    printf("\n  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
+}
+
+static void notice_show(void)
+{
     char *txt = nt_fetch_notice();
-    if (txt) {
-        printf("── 公告 ──\n%s\n──────────\n", txt);
+    if (!txt || !txt[0]) {
         free(txt);
         return;
     }
-#endif
-    printf("  没有公告（引导器启动时会把它取下来）\n");
+    size_t n = strlen(txt);
+    while (n > 0 && (txt[n - 1] == '\n' || txt[n - 1] == '\r'))
+        n--;
+    printf("\n  ┌─ 公告 ─────────────────────────────\n");
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        while (j < n && txt[j] != '\n')
+            j++;
+        printf("  │ ");
+        fwrite(txt + i, 1, j - i, stdout);
+        printf("\n");
+        i = (j < n) ? j + 1 : j;
+    }
+    printf("  └────────────────────────────────────\n");
+    free(txt);
+}
+
+/* 更新成功返回 1（调用方负责重启进程） */
+static int update_once(int argc, char **argv)
+{
+    int rc = cmd_update(argc, argv);
+    return (rc == 0 && nt_updated()) ? 1 : 0;
+}
+
+static void restart_self(char **argv)
+{
+    char self[1024];
+    if (nt_self_path(self, sizeof self) != 0)
+        return;
+    printf("\n  已换成新版本，重启生效...\n");
+    execv(self, argv);
 }
 
 static int cmd_menu(void)
@@ -227,15 +243,11 @@ static int cmd_menu(void)
         printf("\n");
         printf("  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
         printf("  ────────────────────────────\n");
-        printf("  1  查看设备信息\n");
-#ifndef NT_PAYLOAD
+        printf("  1  设备信息\n");
         printf("  2  检查并安装更新\n");
-#endif
-        printf("  3  查看帮助\n");
-#ifndef NT_PAYLOAD
-        printf("  4  更新源（直连 / 国内镜像）\n");
-#endif
-        printf("  5  查看公告\n");
+        printf("  3  下载节点（测速）\n");
+        printf("  4  版本\n");
+        printf("  5  帮助\n");
         printf("  0  退出\n");
         printf("  请输入数字后回车（直接回车 = 1）: ");
         fflush(stdout);
@@ -246,29 +258,21 @@ static int cmd_menu(void)
         }
 
         char c = line[0];
-
         if (c == '\0' || c == '\n' || c == '1' || c == 'i') {
             cmd_info();
-#ifndef NT_PAYLOAD
         } else if (c == '2' || c == 'u') {
-            cmd_update(0, NULL);
-#endif
-        } else if (c == '3' || c == 'h') {
+            if (update_once(0, NULL))
+                return 0;      /* 让 main 重启 */
+        } else if (c == '3' || c == 'n') {
+            nt_cmd_nodes();
+        } else if (c == '4' || c == 'v') {
+            printf("  %s %s (%s)\n", g_self, NT_VERSION, NT_ABI);
+        } else if (c == '5' || c == 'h') {
             usage();
-#ifndef NT_PAYLOAD
-        } else if (c == '4' || c == 's') {
-            cmd_source();
-#endif
-        } else if (c == '5' || c == 'n') {
-            cmd_notice();
         } else if (c == '0' || c == 'q' || c == 'Q') {
             return 0;
         } else {
-#ifdef NT_PAYLOAD
-            printf("  只能输入 0、1、3。\n");
-#else
-            printf("  只能输入 0-4。\n");
-#endif
+            printf("  只能输入 0-5。\n");
         }
     }
 }
@@ -277,14 +281,24 @@ int main(int argc, char **argv)
 {
     if (argc > 0 && argv[0] && argv[0][0])
         g_self = argv[0];
-#ifndef NT_PAYLOAD
     updater_set_prog(g_self);
-#endif
 
     if (argc < 2) {
-        if (isatty(STDIN_FILENO))
-            return cmd_menu();
-        cmd_info();
+        if (!isatty(STDIN_FILENO)) {
+            cmd_info();
+            return 0;
+        }
+        banner();
+        nt_autoselect_node();
+        notice_show();
+        if (update_once(0, NULL)) {
+            restart_self(argv);
+            return 0;
+        }
+        if (cmd_menu() != 0)
+            return 0;
+        if (nt_updated())
+            restart_self(argv);
         return 0;
     }
 
@@ -301,9 +315,8 @@ int main(int argc, char **argv)
         }
         return cmd_cat(argv[2]);
     }
-    if (!strcmp(cmd, "ls")) {
+    if (!strcmp(cmd, "ls"))
         return cmd_ls(argc > 2 ? argv[2] : ".");
-    }
     if (!strcmp(cmd, "sleep")) {
         if (argc < 3) {
             fprintf(stderr, "%s: sleep: 缺少秒数\n", g_self);
@@ -311,13 +324,10 @@ int main(int argc, char **argv)
         }
         return cmd_sleep(argv[2]);
     }
-#ifndef NT_PAYLOAD
     if (!strcmp(cmd, "update"))
         return cmd_update(argc - 2, argv + 2);
-    if (!strcmp(cmd, "source"))
-        return cmd_source();
-#endif
-
+    if (!strcmp(cmd, "nodes") || !strcmp(cmd, "--nodes"))
+        return nt_cmd_nodes();
     if (!strcmp(cmd, "version")) {
         printf("%s %s (%s)\n", g_self, NT_VERSION, NT_ABI);
         return 0;

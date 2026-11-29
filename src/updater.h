@@ -17,6 +17,9 @@
 #define NT_DL_SHA  (-2)
 #define NT_DL_ELF  (-3)
 
+/* 本次进程里是否真的把二进制替换掉了（1 = 换了，该重启） */
+int nt_updated(void);
+
 /* 处理 "update" 子命令：检查 / 下载 / 校验 / 原子替换自身 */
 int cmd_update(int argc, char **argv);
 

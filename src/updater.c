@@ -62,9 +62,13 @@ void updater_set_prog(const char *name)
 /* 小工具                                                              */
 /* ------------------------------------------------------------------ */
 
+static int g_quiet;
+
 static void tls_error(const char *what, int ret)
 {
     char msg[256];
+    if (g_quiet)
+        return;
     mbedtls_strerror(ret, msg, sizeof msg);
     fprintf(stderr, "%s: %s: %s (-0x%04x)\n", g_prog, what, msg, (unsigned)-ret);
 }
@@ -240,9 +244,11 @@ static int conn_open(conn_t *c, const char *host, const char *port)
 
     ret = mbedtls_net_connect(&c->net, host, port, MBEDTLS_NET_PROTO_TCP);
     if (ret != 0) {
-        fprintf(stderr, "%s: 连不上 %s:%s（mbedtls -0x%04x）\n",
-                g_prog, host, port, (unsigned)-ret);
-        fprintf(stderr, "  这个程序直连 GitHub，手机必须能访问 github.com。\n");
+        if (!g_quiet) {
+            fprintf(stderr, "%s: 连不上 %s:%s（mbedtls -0x%04x）\n",
+                    g_prog, host, port, (unsigned)-ret);
+            fprintf(stderr, "  这个程序直连 GitHub，手机必须能访问 github.com。\n");
+        }
         goto fail;
     }
 
@@ -435,12 +441,19 @@ static void dl_show(void)
 
         if (pct > 100)
             pct = 100;
+
+        char bar[25];
+        int fill = pct * 20 / 100;
+        for (int i = 0; i < 20; i++)
+            bar[i] = i < fill ? '#' : '-';
+        bar[20] = '\0';
+
         if (eta >= 0)
-            printf("\r  %3d%%  %6.1f/%6.1f MB  %5.2f MB/s  剩余 %2ds ",
-                   pct, mb, (double)g_dl_total / 1048576.0, sp, eta);
+            printf("\r  [%s] %3d%%  %6.1f/%6.1f MB  %5.2f MB/s  剩 %2ds ",
+                   bar, pct, mb, (double)g_dl_total / 1048576.0, sp, eta);
         else
-            printf("\r  %3d%%  %6.1f/%6.1f MB  %5.2f MB/s          ",
-                   pct, mb, (double)g_dl_total / 1048576.0, sp);
+            printf("\r  [%s] %3d%%  %6.1f/%6.1f MB  %5.2f MB/s           ",
+                   bar, pct, mb, (double)g_dl_total / 1048576.0, sp);
     } else {
         printf("\r  %7.1f MB  %5.2f MB/s          ", mb, sp);
     }
@@ -1000,12 +1013,7 @@ static void conf_load(void)
     fclose(f);
 }
 
-static int g_persist =
-#ifdef NT_PAYLOAD
-    0;      /* 本体不写任何配置：状态全在引导器的单文件包里 */
-#else
-    1;
-#endif
+static int g_persist = 0;   /* 不落任何配置文件：节点每次启动重新测 */
 
 void nt_conf_persist_enable(int on)
 {
@@ -1161,8 +1169,6 @@ static const node_t g_nodes[] = {
     { "gh-proxy",    "https://gh-proxy.com/"    },
     { "ghfast",      "https://ghfast.top/"      },
     { "ghproxy.net", "https://ghproxy.net/"     },
-    { "gitmirror",   "https://hub.gitmirror.com/"},
-    { "ghproxy.cc",  "https://ghproxy.cc/"      },
 };
 #define NT_NODES ((int)(sizeof g_nodes / sizeof g_nodes[0]))
 
@@ -1183,7 +1189,10 @@ static int probe_node(int i)
 
     double t0 = now_sec();
     conn_t c;
-    if (conn_open(&c, host, port[0] ? port : "443") != 0)
+    g_quiet = 1;
+    int rc = conn_open(&c, host, port[0] ? port : "443");
+    g_quiet = 0;
+    if (rc != 0)
         return -1;
     conn_close(&c);
 
@@ -1339,6 +1348,13 @@ static void usage_update(void)
     printf("  arm64-v8a.sha256=<64 位十六进制>\n");
 }
 
+static int g_updated;
+
+int nt_updated(void)
+{
+    return g_updated;
+}
+
 int cmd_update(int argc, char **argv)
 {
     int check_only = 0, force = 0;
@@ -1448,8 +1464,8 @@ int cmd_update(int argc, char **argv)
         return 1;
     }
 
+    g_updated = 1;
     printf("已更新: %s -> %s\n", NT_VERSION, latest);
-    printf("下次运行生效（当前进程仍在用旧映像）。\n");
     return 0;
 }
 
