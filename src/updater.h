@@ -52,6 +52,9 @@ const char *nt_manifest_url(void);
 /* 按配置的镜像前缀改写下载地址 */
 void nt_apply_mirror(char *url, size_t n);
 
+/* 交互式节点选择（直连 / 各镜像 + 测速），返回 0 表示正常 */
+int nt_cmd_nodes(void);
+
 /* 下载到内存并校验 sha256 + ELF 头（云模式用） */
 int nt_download_to_mem(const char *url, const char *expect_sha,
                        unsigned char **out, size_t *outlen);

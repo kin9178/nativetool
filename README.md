@@ -224,16 +224,35 @@ CI 发版时随 Release 上传。设备上：
 改公告不需要重新编译，改 `notice.txt` → 提交 → 等 CI → 下次启动就是新内容。
 公告纯文本，不支持颜色和格式，太长会被截断显示。
 
-## 国内网络：换镜像
+## 节点选择（带测速）
 
-直连 `github.com` 在国内经常不通。设备上进菜单按 **4（更新源）** 选镜像，
-设置写进程序同目录的 `nativetool.conf`：
+直连 `github.com` 在国内经常不通。引导器内置一张节点表，一条命令选：
+
+```bash
+nativetool --nodes
+```
 
 ```
-mirror=https://gh-proxy.com/
+  下载节点（当前：直连 GitHub）
+  ──────────────────────────────
+   1  直连 GitHub   ?ms
+   2  gh-proxy      ?ms
+   3  ghfast        ?ms
+   4  ghproxy.net   ?ms
+   5  gitmirror     ?ms
+   6  ghproxy.cc    ?ms
+
+   t  测速     0 或回车  返回
+  选择:
 ```
 
-镜像的工作方式就是拼前缀：
+- `?ms` 表示没测过；按 `t` 逐个做 **TCP 连接 + TLS 握手**测速，测过就变成 `45 ms` 这样的实数，不通显示「不通」
+- 输入编号即切换，写进 `.nativetool/conf` 的 `mirror=`，下次启动生效
+- 选 `1` 就是直连（把 mirror 清空）
+- 测的是到节点握手的耗时，不等于下载速度，但足够区分「能通／不通／慢」
+- 节点表编在程序里（`src/updater.c` 的 `g_nodes[]`），加节点改这张表重编即可
+
+拿到前缀后，拼 URL 的方式就是简单相加：
 
 ```
 https://gh-proxy.com/https://github.com/owner/repo/releases/latest/download/latest.txt
@@ -250,7 +269,7 @@ https://gh-proxy.com/https://github.com/owner/repo/releases/latest/download/late
 
 **安全代价必须说清楚**：走镜像时清单和二进制**都**从镜像来，镜像可以把两者一起改掉。
 这时 sha256 只防传输损坏，不防镜像作恶 —— 等于自己验证自己。
-信任实际落在镜像运营者身上，TLS 只能证明"你连的确实是 gh-proxy.com"。
+信任实际落在镜像运营者身上，TLS 只能证明「你连的确实是 gh-proxy.com」。
 要真正防住，得让清单留在可信源、只让二进制走镜像，这个程序目前没做双源。
 
 ## 更新过程做了什么

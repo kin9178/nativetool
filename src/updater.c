@@ -1133,6 +1133,108 @@ int cmd_source(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* 节点选择：直连 GitHub 或各镜像站，带握手测速                          */
+
+typedef struct { const char *name; const char *prefix; } node_t;
+
+static const node_t g_nodes[] = {
+    { "直连 GitHub", ""                        },
+    { "gh-proxy",    "https://gh-proxy.com/"    },
+    { "ghfast",      "https://ghfast.top/"      },
+    { "ghproxy.net", "https://ghproxy.net/"     },
+    { "gitmirror",   "https://hub.gitmirror.com/"},
+    { "ghproxy.cc",  "https://ghproxy.cc/"      },
+};
+#define NT_NODES ((int)(sizeof g_nodes / sizeof g_nodes[0]))
+
+static int g_node_ms[NT_NODES];
+
+static const char *node_probe_url(int i)
+{
+    return g_nodes[i].prefix[0] ? g_nodes[i].prefix : "https://github.com/";
+}
+
+static int probe_node(int i)
+{
+    char host[256], port[16], path[512];
+
+    if (parse_url(node_probe_url(i), host, sizeof host,
+                  port, sizeof port, path, sizeof path) != 0)
+        return -1;
+
+    double t0 = now_sec();
+    conn_t c;
+    if (conn_open(&c, host, port[0] ? port : "443") != 0)
+        return -1;
+    conn_close(&c);
+
+    return (int)((now_sec() - t0) * 1000.0 + 0.5);
+}
+
+static int node_current(void)
+{
+    conf_load();
+    for (int i = 0; i < NT_NODES; i++)
+        if (!strcmp(g_nodes[i].prefix, g_mirror))
+            return i;
+    return -1;
+}
+
+int nt_cmd_nodes(void)
+{
+    char line[80];
+
+    for (;;) {
+        int cur = node_current();
+
+        printf("\n  下载节点（当前：%s）\n",
+               cur >= 0 ? g_nodes[cur].name : "自定义或未知");
+        printf("  ──────────────────────────────\n");
+        for (int i = 0; i < NT_NODES; i++) {
+            char ms[24];
+            if (g_node_ms[i] > 0)
+                snprintf(ms, sizeof ms, "%d ms", g_node_ms[i]);
+            else
+                snprintf(ms, sizeof ms, "?ms");
+            printf("   %d  %-12s %s\n", i + 1, g_nodes[i].name, ms);
+        }
+        printf("\n   t  测速     0 或回车  返回\n  选择: ");
+        fflush(stdout);
+
+        if (!fgets(line, sizeof line, stdin))
+            return 0;
+
+        char c = line[0];
+
+        if (c == '0' || c == 'q' || c == '\n')
+            return 0;
+
+        if (c == 't' || c == 'T') {
+            for (int i = 0; i < NT_NODES; i++) {
+                printf("   测 %-12s ", g_nodes[i].name);
+                fflush(stdout);
+                g_node_ms[i] = probe_node(i);
+                if (g_node_ms[i] > 0)
+                    printf("%d ms\n", g_node_ms[i]);
+                else
+                    printf("不通\n");
+            }
+            continue;
+        }
+
+        if (c >= '1' && c <= '9' && c - '1' < NT_NODES) {
+            int idx = c - '1';
+            if (conf_write(g_nodes[idx].prefix, "") != 0)
+                return 1;
+            printf("   已切到「%s」，下次启动生效\n", g_nodes[idx].name);
+            return 0;
+        }
+
+        printf("   只能输入 1-%d、t 或 0。\n", NT_NODES);
+    }
+}
+
 static void usage_update(void)
 {
     printf("用法: %s update [--check] [--force]\n\n", g_prog);

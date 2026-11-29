@@ -27,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.5.0"
+#define NT_LAUNCHER_VERSION "1.6.0"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -457,7 +457,7 @@ int main(int argc, char **argv)
     }
     setup_paths(dir);
 
-    int force = 0, only_update = 0, show_ver = 0, mode_override = -1;
+    int force = 0, only_update = 0, show_ver = 0, show_nodes = 0, mode_override = -1;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--update"))
@@ -468,6 +468,8 @@ int main(int argc, char **argv)
             mode_override = NT_MODE_CLOUD;
         else if (!strcmp(argv[i], "--disk"))
             mode_override = NT_MODE_ENCRYPTED;
+        else if (!strcmp(argv[i], "--nodes") || !strcmp(argv[i], "-N"))
+            show_nodes = 1;
         else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V"))
             show_ver = 1;
     }
@@ -475,6 +477,9 @@ int main(int argc, char **argv)
     int mode = mode_override >= 0 ? mode_override : nt_conf_mode();
     if (mode != NT_MODE_CLOUD)
         mode = NT_MODE_ENCRYPTED;
+
+    if (show_nodes)
+        return nt_cmd_nodes();
 
     if (show_ver) {
         print_version(mode);
@@ -513,7 +518,7 @@ int main(int argc, char **argv)
         }
 
         fprintf(stderr, "%s: 取不到清单 %s\n", g_prog, mu ? mu : "(未配置)");
-        fprintf(stderr, "  没网或被墙的话：nativetool --source 换镜像，\n");
+        fprintf(stderr, "  没网或被墙的话：nativetool --nodes 换个节点（带测速），\n");
         fprintf(stderr, "  或者临时用 NATIVETOOL_MANIFEST=<清单地址> 覆盖。\n");
         return 1;
     }
