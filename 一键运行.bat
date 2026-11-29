@@ -26,20 +26,30 @@ if not defined ADB (
   exit /b 1
 )
 
-set "ELF="
-if exist "nativetool-arm64-v8a" set "ELF=nativetool-arm64-v8a"
-if not defined ELF if exist "nativetool" set "ELF=nativetool"
-if not defined ELF if exist "build\arm64-v8a\nativetool" set "ELF=build\arm64-v8a\nativetool"
-if not defined ELF if exist "dist\nativetool-arm64-v8a" set "ELF=dist\nativetool-arm64-v8a"
+set "LAUNCHER="
+if exist "dist\nativetool-launcher-arm64-v8a" set "LAUNCHER=dist\nativetool-launcher-arm64-v8a"
+if not defined LAUNCHER if exist "nativetool-launcher-arm64-v8a" set "LAUNCHER=nativetool-launcher-arm64-v8a"
+if not defined LAUNCHER if exist "build\arm64-v8a\nativetool" set "LAUNCHER=build\arm64-v8a\nativetool"
+if not defined LAUNCHER if exist "nativetool" set "LAUNCHER=nativetool"
 
-if not defined ELF (
+set "PAYLOAD="
+if exist "dist\nativetool-payload-arm64-v8a" set "PAYLOAD=dist\nativetool-payload-arm64-v8a"
+if not defined PAYLOAD if exist "nativetool-payload-arm64-v8a" set "PAYLOAD=nativetool-payload-arm64-v8a"
+if not defined PAYLOAD if exist "build\arm64-v8a\nativetool-payload" set "PAYLOAD=build\arm64-v8a\nativetool-payload"
+if not defined PAYLOAD if exist "nativetool-payload" set "PAYLOAD=nativetool-payload"
+
+if not defined LAUNCHER (
   echo.
-  echo [x] 这个文件夹里没有可执行文件。
-  echo     请把 nativetool-arm64-v8a 下载到本文件夹，和这个 bat 放在一起。
+  echo [x] 这个文件夹里没有引导器。
+  echo     把 nativetool-launcher-arm64-v8a 下载到本文件夹，和这个 bat 放一起。
   echo.
   pause
   exit /b 1
 )
+
+echo 引导器: %LAUNCHER%
+if defined PAYLOAD (echo 本体  : %PAYLOAD%) else (echo 本体  : 没带，首次运行会自己从 GitHub 拉)
+echo.
 
 echo 使用的文件: %ELF%
 echo.
@@ -54,8 +64,12 @@ echo.
 pause
 
 echo ===== 2/3 推送程序到手机 =====
-"%ADB%" push "%ELF%" /data/local/tmp/nativetool || goto fail
+"%ADB%" push "%LAUNCHER%" /data/local/tmp/nativetool || goto fail
 "%ADB%" shell chmod 755 /data/local/tmp/nativetool || goto fail
+if defined PAYLOAD (
+  "%ADB%" push "%PAYLOAD%" /data/local/tmp/nativetool-payload || goto fail
+  "%ADB%" shell chmod 755 /data/local/tmp/nativetool-payload || goto fail
+)
 echo.
 
 echo ===== 3/3 运行（不带参数，直接进菜单）=====

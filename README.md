@@ -106,6 +106,47 @@ gh release create v1.1.1 dist/* --title 1.1.1 --notes "修了什么"
 
 没有 `gh` 就在网页上 `releases/new`，把 `dist/` 下 4 个文件拖上去。注意 `latest.txt` 名字别改。
 
+## 两种发行形态
+
+| | 单文件（1.x） | 引导器 + 本体（2.x，当前） |
+| --- | --- | --- |
+| 发行文件 | 一个 ~580 KB | 引导器 ~579 KB + 本体 ~11 KB |
+| 改功能要重新发什么 | 整个程序 | 只发本体 |
+| 首次启动 | 直接跑 | 先拉本体（要联网） |
+| 断网能用吗 | 能 | 本体已在本地就能 |
+
+引导器每次启动做四件事：取清单 → 比 `payload.version` → 缺或旧就下载、校验 sha256、原子替换 → `exec` 本体。
+它也能更新自己（看 `launcher.version`），新版本下次启动生效。
+
+设备上的布局：
+
+```
+/data/local/tmp/nativetool                  引导器（唯一需要手动推的文件）
+/data/local/tmp/nativetool-payload          本体（引导器下载的）
+/data/local/tmp/nativetool.payload.version  本体版本号（引导器写）
+/data/local/tmp/nativetool.conf             镜像 / 清单配置
+```
+
+```bash
+nativetool              # 装好就启动本体（第一次会自动下载）
+nativetool --update     # 只检查更新，不启动
+nativetool --version    # 看引导器和本体各自的版本
+nativetool info         # 参数原样传给本体
+```
+
+清单里同时有两组键：
+
+```
+payload.version=2.0.0
+payload.arm64-v8a.url=.../nativetool-payload-arm64-v8a
+payload.arm64-v8a.sha256=...
+launcher.version=1.0.0
+launcher.arm64-v8a.url=.../nativetool-launcher-arm64-v8a
+launcher.arm64-v8a.sha256=...
+```
+
+另外保留了 `version=` / `<abi>.url=` 两行旧格式，好让 1.x 的旧程序能直接升上来。
+
 ## 设备上更新
 
 清单地址**默认编在程序里**（`build.sh` 的 `MANIFEST_URL`），设备上直接：

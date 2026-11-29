@@ -3,11 +3,17 @@
 # 用 Android NDK 的 clang 交叉编译出独立的 Android ELF 可执行文件。
 # 不需要 gradle、不需要 APK、不需要 Java。
 #
+# 两个产物：
+#   nativetool         引导器：带 TLS，负责下载/校验/替换并启动本体（~570KB）
+#   nativetool-payload 程序本体：纯业务，不带 TLS/更新代码（~10KB）
+#
 # 用法:
-#   ./build.sh                   构建 build/<abi>/nativetool（动态链接 bionic + 内置 HTTPS 更新）
-#   WITH_UPDATE=0 ./build.sh     不编更新功能（产物 ~10KB）
+#   ./build.sh                   只编引导器
+#   TARGET=payload ./build.sh    只编本体
+#   BOTH=1 ./build.sh            两个都编（发布时用这个）
+#   WITH_UPDATE=0 ./build.sh     引导器不编 TLS（产物 ~10KB，只用于本机验证）
 #   STATIC=1 ./build.sh          静态链接（单文件，不依赖设备 libc.so）
-#   MANIFEST_URL=https://... ./build.sh    把清单地址编进程序
+#   MANIFEST_URL=https://... ./build.sh    把清单地址编进引导器
 #   ABIS="arm64-v8a" ./build.sh  API=24 ./build.sh  FORCE=1 ./build.sh
 #
 set -euo pipefail
@@ -15,17 +21,47 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-NAME="${NAME:-nativetool}"
-SRC="${SRC:-src/main.c}"
+TARGET="${TARGET:-launcher}"
+BOTH="${BOTH:-0}"
 OUT="${OUT:-build}"
 API="${API:-21}"
 ABIS="${ABIS:-arm64-v8a}"
 STATIC="${STATIC:-0}"
 WITH_UPDATE="${WITH_UPDATE:-1}"
-# 默认清单地址编进程序：设备上直接 `nativetool update` 就能用，不用设环境变量。
+# 默认清单地址编进引导器：设备上直接跑就有更新源，不用设环境变量。
 # 换仓库时改这里，或构建时 MANIFEST_URL=https://... ./build.sh 覆盖。
 MANIFEST_URL="${MANIFEST_URL:-https://github.com/kin9178/nativetool/releases/latest/download/latest.txt}"
 DQ='"'
+
+if [ "$BOTH" = 1 ]; then
+    BOTH=0 TARGET=launcher ./build.sh
+    echo
+    BOTH=0 TARGET=payload ./build.sh
+    exit 0
+fi
+
+case "$TARGET" in
+    launcher)
+        DEFAULT_NAME=nativetool
+        SRCS_BASE=(src/launcher.c)
+        ;;
+    payload)
+        DEFAULT_NAME=nativetool-payload
+        SRCS_BASE=(src/main.c)
+        ;;
+    *)
+        echo "错误: TARGET 只能是 launcher 或 payload（现在是 $TARGET）" >&2
+        exit 1
+        ;;
+esac
+
+NAME="${NAME:-$DEFAULT_NAME}"
+
+if [ "$TARGET" = launcher ] && [ "$WITH_UPDATE" = 1 ]; then
+    WANT_TLS=1
+else
+    WANT_TLS=0
+fi
 
 # ---------- 找 NDK ----------
 find_ndk() {
@@ -64,8 +100,8 @@ READELF="$BIN/llvm-readelf$EXT"
 
 [ -x "$CLANG" ] || { echo "错误: 找不到 $CLANG" >&2; exit 1; }
 
-if [ "$WITH_UPDATE" = 1 ] && [ ! -d third_party/mbedtls/library ]; then
-    echo "错误: 缺少 third_party/mbedtls（更新功能依赖它）。" >&2
+if [ "$WANT_TLS" = 1 ] && [ ! -d third_party/mbedtls/library ]; then
+    echo "错误: 缺少 third_party/mbedtls（引导器依赖它）。" >&2
     echo "  修复: tools/fetch-mbedtls.sh   或   WITH_UPDATE=0 ./build.sh" >&2
     exit 1
 fi
@@ -103,10 +139,11 @@ build_mbed() {
     "$AR" rcs "$objdir/libmbedtls.a" "$objdir"/*.o
 }
 
+echo "产物  : $NAME（$([ "$TARGET" = launcher ] && echo 引导器 || echo 程序本体)）"
 echo "NDK   : $NDK"
 echo "clang : $($CLANG --version | head -n1)"
-echo "模式  : $([ "$STATIC" = 1 ] && echo '静态链接' || echo '动态链接 bionic')，更新功能 $([ "$WITH_UPDATE" = 1 ] && echo 开 || echo 关)"
-if [ -n "${MANIFEST_URL:-}" ]; then
+echo "模式  : $([ "$STATIC" = 1 ] && echo '静态链接' || echo '动态链接 bionic')，TLS $([ "$WANT_TLS" = 1 ] && echo 开 || echo 关)"
+if [ "$TARGET" = launcher ] && [ -n "${MANIFEST_URL:-}" ]; then
     echo "清单  : $MANIFEST_URL"
 fi
 echo
@@ -127,12 +164,15 @@ for ABI in $ABIS; do
             -ffunction-sections -fdata-sections -D_FORTIFY_SOURCE=2)
 
     DEFS=()
-    if [ -n "${MANIFEST_URL:-}" ]; then
+    if [ "$TARGET" = launcher ] && [ -n "${MANIFEST_URL:-}" ]; then
         DEFS+=("-DNT_MANIFEST_URL=${DQ}${MANIFEST_URL}${DQ}")
+    fi
+    if [ "$TARGET" = payload ]; then
+        DEFS+=("-DNT_PAYLOAD=1")
     fi
 
     INCLUDES=()
-    if [ "$WITH_UPDATE" = 1 ]; then
+    if [ "$WANT_TLS" = 1 ]; then
         INCLUDES+=("-Ithird_party/mbedtls/include")
     fi
 
@@ -146,9 +186,9 @@ for ABI in $ABIS; do
 
     printf '>> %-12s %s\n' "$ABI" "$TRIPLE"
 
-    SRCS=("$SRC")
+    SRCS=("${SRCS_BASE[@]}")
     EXTRA_LINK=()
-    if [ "$WITH_UPDATE" = 1 ]; then
+    if [ "$WANT_TLS" = 1 ]; then
         OBJDIR="$OUT/obj/$ABI"
         if [ "${FORCE:-0}" = 1 ]; then rm -rf "$OBJDIR"; fi
         build_mbed "$TRIPLE" "$OBJDIR"

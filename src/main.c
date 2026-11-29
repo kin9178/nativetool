@@ -25,7 +25,10 @@
 #include <sys/system_properties.h>
 #endif
 
+/* 编成"本体"（TARGET=payload）时不带更新代码：更新交给引导器。 */
+#ifndef NT_PAYLOAD
 #include "updater.h"
+#endif
 #include "version.h"
 
 static const char *g_self = "nativetool";
@@ -179,8 +182,10 @@ static void usage(void)
     printf("  cat <文件>        按字节输出文件内容\n");
     printf("  ls [目录]         列出目录（默认当前目录）\n");
     printf("  sleep <秒>        休眠\n");
+#ifndef NT_PAYLOAD
     printf("  update [选项]     从 GitHub 检查并自更新（--check / --force）\n");
     printf("  source            切换更新源（直连 / 国内镜像）\n");
+#endif
     printf("  version           版本号\n");
     printf("  help              本帮助\n\n");
     printf("示例: %s info\n", g_self);
@@ -196,9 +201,13 @@ static int cmd_menu(void)
         printf("  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
         printf("  ────────────────────────────\n");
         printf("  1  查看设备信息\n");
+#ifndef NT_PAYLOAD
         printf("  2  检查并安装更新\n");
+#endif
         printf("  3  查看帮助\n");
+#ifndef NT_PAYLOAD
         printf("  4  更新源（直连 / 国内镜像）\n");
+#endif
         printf("  0  退出\n");
         printf("  请输入数字后回车（直接回车 = 1）: ");
         fflush(stdout);
@@ -212,16 +221,24 @@ static int cmd_menu(void)
 
         if (c == '\0' || c == '\n' || c == '1' || c == 'i') {
             cmd_info();
+#ifndef NT_PAYLOAD
         } else if (c == '2' || c == 'u') {
             cmd_update(0, NULL);
+#endif
         } else if (c == '3' || c == 'h') {
             usage();
+#ifndef NT_PAYLOAD
         } else if (c == '4' || c == 's') {
             cmd_source();
+#endif
         } else if (c == '0' || c == 'q' || c == 'Q') {
             return 0;
         } else {
-            printf("  只能输入 0-3。\n");
+#ifdef NT_PAYLOAD
+            printf("  只能输入 0、1、3。\n");
+#else
+            printf("  只能输入 0-4。\n");
+#endif
         }
     }
 }
@@ -230,7 +247,9 @@ int main(int argc, char **argv)
 {
     if (argc > 0 && argv[0] && argv[0][0])
         g_self = argv[0];
+#ifndef NT_PAYLOAD
     updater_set_prog(g_self);
+#endif
 
     if (argc < 2) {
         if (isatty(STDIN_FILENO))
@@ -262,10 +281,12 @@ int main(int argc, char **argv)
         }
         return cmd_sleep(argv[2]);
     }
+#ifndef NT_PAYLOAD
     if (!strcmp(cmd, "update"))
         return cmd_update(argc - 2, argv + 2);
     if (!strcmp(cmd, "source"))
         return cmd_source();
+#endif
 
     if (!strcmp(cmd, "version")) {
         printf("%s %s (%s)\n", g_self, NT_VERSION, NT_ABI);

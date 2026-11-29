@@ -1014,3 +1014,48 @@ int cmd_update(int argc, char **argv)
     printf("下次运行生效（当前进程仍在用旧映像）。\n");
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* 给引导器（launcher.c）用的接口                                       */
+/* ------------------------------------------------------------------ */
+
+int nt_cmp_version(const char *a, const char *b)
+{
+    return cmp_version(a, b);
+}
+
+int nt_manifest_get(const char *text, const char *key, char *out, size_t cap)
+{
+    return manifest_get(text, key, out, cap);
+}
+
+char *nt_fetch_text(const char *url)
+{
+    membuf_t mb = { NULL, 0, 0 };
+
+    if (http_fetch(url, mem_sink, &mb, 0) != 0) {
+        free(mb.data);
+        return NULL;
+    }
+    return mb.data;
+}
+
+int nt_download_verify(const char *url, const char *dest, const char *expect_sha)
+{
+    return download_verify(url, dest, expect_sha);
+}
+
+const char *nt_manifest_url(void)
+{
+    return manifest_url();
+}
+
+void nt_apply_mirror(char *url, size_t n)
+{
+    apply_mirror(url, n);
+}
+
+int nt_self_path(char *buf, size_t n)
+{
+    return self_path(buf, n) > 0 ? 0 : -1;
+}
