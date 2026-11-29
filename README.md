@@ -50,10 +50,16 @@ $NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang \
 ```bash
 adb push build/arm64-v8a/nativetool /data/local/tmp/
 adb shell chmod 755 /data/local/tmp/nativetool
-adb shell /data/local/tmp/nativetool info
+adb shell -t /data/local/tmp/nativetool      # 不带参数 = 菜单（1 设备信息 / 2 更新 / 3 帮助 / 0 退出）
 ```
 
-或 `./run.sh` / `./run.sh update --check`。
+**不想记命令**：双击仓库里的 `一键运行.bat`（把它和下载下来的 `nativetool-arm64-v8a` 放同一个文件夹），
+它会自己找 adb、推送、进菜单。
+
+也可以 `./run.sh`（不带参数 = 菜单；`./run.sh info` 也可以）。
+
+必须放 `/data/local/tmp`：它的 SELinux 上下文是 `shell_data_file`，`shell` 用户可执行。
+`/sdcard` 是 noexec 分区，放那里跑不起来。
 
 必须放 `/data/local/tmp`：它的 SELinux 上下文是 `shell_data_file`，`shell` 用户可执行。
 `/sdcard` 是 noexec 分区，放那里跑不起来。

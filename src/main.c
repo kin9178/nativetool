@@ -185,6 +185,43 @@ static void usage(void)
     printf("示例: %s info\n", g_self);
 }
 
+/* 不带参数时进入这个菜单：不用记命令，输入数字即可。 */
+static int cmd_menu(void)
+{
+    char line[64];
+
+    for (;;) {
+        printf("\n");
+        printf("  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
+        printf("  ────────────────────────────\n");
+        printf("  1  查看设备信息\n");
+        printf("  2  检查并安装更新\n");
+        printf("  3  查看帮助\n");
+        printf("  0  退出\n");
+        printf("  请输入数字后回车（直接回车 = 1）: ");
+        fflush(stdout);
+
+        if (!fgets(line, sizeof line, stdin)) {
+            printf("\n");
+            return 0;
+        }
+
+        char c = line[0];
+
+        if (c == '\0' || c == '\n' || c == '1' || c == 'i') {
+            cmd_info();
+        } else if (c == '2' || c == 'u') {
+            cmd_update(0, NULL);
+        } else if (c == '3' || c == 'h') {
+            usage();
+        } else if (c == '0' || c == 'q' || c == 'Q') {
+            return 0;
+        } else {
+            printf("  只能输入 0-3。\n");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 0 && argv[0] && argv[0][0])
@@ -192,6 +229,8 @@ int main(int argc, char **argv)
     updater_set_prog(g_self);
 
     if (argc < 2) {
+        if (isatty(STDIN_FILENO))
+            return cmd_menu();
         cmd_info();
         return 0;
     }

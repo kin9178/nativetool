@@ -72,4 +72,4 @@ echo "  gh release create $TAG dist/* --title \"$VERSION\" --notes \"release $VE
 echo "  或者网页 https://github.com/$REPO/releases/new 手动上传 dist/ 下所有文件"
 echo
 echo "设备端更新:"
-echo "  NATIVETOOL_MANIFEST=https://github.com/$REPO/releases/latest/download/latest.txt $NAME update"
+echo "  $NAME update    # 清单地址已编进程序，无需环境变量"

@@ -22,6 +22,10 @@ API="${API:-21}"
 ABIS="${ABIS:-arm64-v8a}"
 STATIC="${STATIC:-0}"
 WITH_UPDATE="${WITH_UPDATE:-1}"
+# 默认清单地址编进程序：设备上直接 `nativetool update` 就能用，不用设环境变量。
+# 换仓库时改这里，或构建时 MANIFEST_URL=https://... ./build.sh 覆盖。
+MANIFEST_URL="${MANIFEST_URL:-https://github.com/kin9178/nativetool/releases/latest/download/latest.txt}"
+DQ='"'
 
 # ---------- 找 NDK ----------
 find_ndk() {
@@ -124,7 +128,7 @@ for ABI in $ABIS; do
 
     DEFS=()
     if [ -n "${MANIFEST_URL:-}" ]; then
-        DEFS+=("-DNT_MANIFEST_URL=\"$MANIFEST_URL\"")
+        DEFS+=("-DNT_MANIFEST_URL=${DQ}${MANIFEST_URL}${DQ}")
     fi
 
     INCLUDES=()
