@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 chcp 65001 >nul
 setlocal
 
@@ -11,26 +11,26 @@ if errorlevel 1 (
   ) else if exist "%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe" (
     set "ADB=%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"
   ) else (
-    echo 找不到 adb，把 platform-tools 加进 PATH 或改这个脚本。
+    echo 找不到 adb，请把 platform-tools 加进 PATH 或改这个脚本。
     pause
     exit /b 1
   )
 )
 
 set "LAUNCHER=build\arm64-v8a\nativetool"
-if not exist "%LAUNCHER%" set "LAUNCHER=dist\nativetool-launcher-arm64-v8a"
+if not exist "%LAUNCHER%" set "LAUNCHER=dist\nativetool"
 if not exist "%LAUNCHER%" (
-  echo 没找到编译好的 arm64-v8a 程序，先跑 build.sh
+  echo 没找到编译好的 arm64-v8a 引导器，先跑 build.sh
   pause
   exit /b 1
 )
 
-echo 推引导器 %LAUNCHER% ...
+echo 推送引导器 %LAUNCHER% ...
 "%ADB%" push "%LAUNCHER%" /data/local/tmp/nativetool || goto :fail
 "%ADB%" shell chmod 755 /data/local/tmp/nativetool || goto :fail
 
 echo.
-echo 启动（本体从云端取，不落地）
+echo 启动（全部自动：公告 → 测速选节点 → 更新 → 跑本体）
 "%ADB%" shell -t /data/local/tmp/nativetool
 pause
 exit /b 0

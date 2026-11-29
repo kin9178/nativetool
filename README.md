@@ -50,36 +50,44 @@ $NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang \
 ```bash
 adb push build/arm64-v8a/nativetool /data/local/tmp/
 adb shell chmod 755 /data/local/tmp/nativetool
-adb shell -t /data/local/tmp/nativetool      # 不带参数 → 菜单
+adb shell -t /data/local/tmp/nativetool      # 不带参数，什么都不用选
 ```
 
-**0 个参数就能用到全部功能**，不带参数进的是引导器菜单：
+**0 个参数，全自动**，启动顺序固定为：
 
 ```
-   nativetool
-  ──────────────────────────────
-   引导器  1.6.1
-   本体    2.6.1
-   模式    加密缓存
-   最低    2.4.0
-
-   1  启动（先检查更新，再运行本体）
-   2  只更新，不启动
-   3  选择下载节点（带测速）
-   4  版本信息
-   0  退出
+┌─ 公告（本地缓存，秒出）
+│
+│  测速选节点
+│  ──────────────────────────
+│   1  直连 GitHub   1234 ms
+│   2  gh-proxy        45 ms   ← 用这个
+│   3  ghfast         212 ms
+│   4  ghproxy.net   3180 ms
+│   5  gitmirror      不通
+│   6  ghproxy.cc     不通
+│
+│  引导器有新版本 2.0.1，正在更新...
+│  引导器已更新，直接重启进新版本
+│
+│  下载本体 3.0.0...
+│  本体已存进 /data/local/tmp/.nativetool/state（11504 字节，就一个文件）
+│
+└─ 本体菜单
 ```
 
-按回车等于选 1。选 1 之后才进入本体自己的菜单（设备信息 / 更新 / 公告）。
+四个动作全自动，**没有任何需要按键的地方**：
 
-命令行的 `--update` / `--force` / `--nodes` / `--cloud` / `--version` 只是给脚本和熟手用的快捷方式，
-正常用不着。
+1. **公告先显示** —— 打的是上次缓存的公告，不等网络，联网后再拉一次，有变化才重打
+2. **自动测速选节点** —— 6 个节点并发握手测速，3 秒封顶，直接选最快的写进配置
+3. **引导器自更新后立刻跑新版本** —— 下载校验完 `execv` 自己，不等下一次启动
+4. **本体收成一个文件** —— 密文和版本号一起写进 `.nativetool/state`，不是一堆散文件
 
-**不想记命令**：双击仓库里的 `一键运行.bat`（把它和 `nativetool` 放同一个文件夹），
-它会自己找 adb、推送、执行（不带参数，直接进菜单）。
+不想要测速（比如本来就知道哪个快）：`nativetool --no-node-test`
 
-必须放 `/data/local/tmp`：它的 SELinux 上下文是 `shell_data_file`，`shell` 用户可执行。
-`/sdcard` 是 noexec 分区，放那里跑不起来。
+必须放 `/data/local/tmp`：SELinux 上下文 `shell_data_file`，`shell` 用户可执行；`/sdcard` 是 noexec。
+
+**不想记命令**：双击 `一键运行.bat`（和 `nativetool` 放同一个文件夹），它自己找 adb、推送、启动。
 
 ---
 
@@ -123,56 +131,34 @@ gh release create v1.1.1 dist/* --title 1.1.1 --notes "修了什么"
 
 没有 `gh` 就在网页上 `releases/new`，把 `dist/` 下 4 个文件拖上去。注意 `latest.txt` 名字别改。
 
-## 运行形态：密文留在磁盘，只有引导器能跑
+## 运行形态：本体就一个文件，且是密文
 
-本体是**加密**之后留在磁盘上的：
-
-```
-/data/local/tmp/nativetool                      引导器（唯一需要手动推的文件）
-/data/local/tmp/.nativetool/nativetool-payload  AES-256-CBC 密文（前 16 字节 IV）
-/data/local/tmp/.nativetool/payload.version     密文对应的版本号
-/data/local/tmp/.nativetool/conf                可选，换过镜像/模式才会有
-```
-
-启动流程：
+磁盘上只会出现三样东西，都在 `.nativetool/` 里：
 
 ```
-取清单 → 本地密文版本旧就下载新密文（校验 sha256）→ 读密文
-      → 内存里解密（密钥编在引导器里）→ 校验 ELF 头 → memfd 执行
+/data/local/tmp/nativetool              引导器（唯一需要手动推的文件）
+/data/local/tmp/.nativetool/state       本体：一个文件，密文 + 版本号
+/data/local/tmp/.nativetool/notice.txt  公告缓存（纯文本）
+/data/local/tmp/.nativetool/conf        设置（换过节点才有）
 ```
 
-磁盘上**没有明文本体**：直接拿 `nativetool-payload` 去执行，得到的是一串乱码
-（`chmod 755` 之后执行会报 Exec format error 之类）。只有 `nativetool` 能把它解开。
-
-想连密文都不留，加 `--cloud`：每次从云端下载到内存，解完直接跑，磁盘一个字节不写。
-
-| | 加密缓存（默认） | 云（`--cloud`） |
-| --- | --- | --- |
-| 磁盘 | 约 11 KB 密文 | 0 |
-| 启动 | 本地读 + 解密 | 下载 + 解密 |
-| 断网 | 能用 | 不能用 |
-
-```bash
-nativetool              # 正常启动
-nativetool --update     # 只下载并验证密文，不启动
-nativetool --cloud      # 这次不落地
-nativetool --force      # 强制重下密文
-nativetool --version    # 引导器版本、模式、密文路径
-nativetool info         # 参数原样传给本体
-```
-
-清单里本体有三种地址，引导器优先用密文那种：
+`state` 是自制的小容器，头部是文本、后面跟原始密文字节：
 
 ```
-payload.version=2.2.0
-payload.arm64-v8a.enc.url=.../nativetool-payload-arm64-v8a.enc
-payload.arm64-v8a.enc.sha256=...
-payload.arm64-v8a.url=.../nativetool-payload-arm64-v8a        （明文，留给老版本）
-payload.arm64-v8a.sha256=...
+NTST1
+payload.version=3.0.0
+launcher.version=2.0.0
+min.version=2.4.0
+payload.len=11504
+
+<11504 字节 AES-256-CBC 密文，前 16 字节是 IV>
 ```
 
-密钥是编进引导器的对称密钥，防的是「随手拿走直接跑 / 拷到别的机器上跑」，
-**不是**防住有耐心的逆向——这个要说清楚，别当密码学保护用。
+这样做的原因：以前是 `nativetool-payload` + `payload.version` + `min.version` + `launcher.version`
+四个散文件，删一个就打架；现在换版本、断网降级、强制更新都只动这一个文件，
+原子性靠 `rename` 保证（先写 `state.tmp.<pid>`，再 rename）。
+
+老版本升上来时，引导器会把散文件自动合并进 `state` 并删掉它们，只提示一行。
 
 ## 设备上更新
 
@@ -243,7 +229,8 @@ CI 发版时随 Release 上传。设备上：
 
 ## 节点选择（带测速）
 
-直连 `github.com` 在国内经常不通。引导器内置一张节点表，一条命令选：
+直连 `github.com` 在国内经常不通。引导器内置一张节点表，**正常启动时会自动测速并选最快的**；
+想手动挑或者看实时延迟：
 
 ```bash
 nativetool --nodes

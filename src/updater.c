@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -1233,6 +1234,78 @@ int nt_cmd_nodes(void)
 
         printf("   只能输入 1-%d、t 或 0。\n", NT_NODES);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* 自动测速：并发探测所有节点，挑最快的写进配置                          */
+
+typedef struct { int idx; int ms; } nprobe_t;
+
+static nprobe_t g_np[NT_NODES];
+
+static void *nprobe_thread(void *arg)
+{
+    nprobe_t *p = (nprobe_t *)arg;
+
+    p->ms = probe_node(p->idx);
+    return NULL;
+}
+
+int nt_autoselect_node(void)
+{
+    pthread_t th[NT_NODES];
+    int created[NT_NODES];
+
+    printf("\n  测速选节点\n  ──────────────────────────\n");
+
+    for (int i = 0; i < NT_NODES; i++) {
+        g_np[i].idx = i;
+        g_np[i].ms  = -2;                 /* -2 = 还在测，-1 = 不通 */
+        created[i]  = (pthread_create(&th[i], NULL, nprobe_thread, &g_np[i]) == 0);
+        if (created[i])
+            pthread_detach(th[i]);
+        else
+            g_np[i].ms = -1;
+    }
+
+    /* 最多等 3 秒 */
+    for (int t = 0; t < 30; t++) {
+        int left = 0;
+
+        for (int i = 0; i < NT_NODES; i++)
+            if (g_np[i].ms == -2)
+                left++;
+        if (!left)
+            break;
+        usleep(100000);
+    }
+
+    int best = -1;
+
+    for (int i = 0; i < NT_NODES; i++) {
+        if (g_np[i].ms == -2)
+            g_np[i].ms = -1;
+        g_node_ms[i] = g_np[i].ms;
+        if (g_np[i].ms > 0 && (best < 0 || g_np[i].ms < g_np[best].ms))
+            best = i;
+
+        printf("   %d  %-12s ", i + 1, g_nodes[i].name);
+        if (g_np[i].ms > 0)
+            printf("%5d ms%s\n", g_np[i].ms, i == best ? "   ← 用这个" : "");
+        else
+            printf("   不通\n");
+        fflush(stdout);
+    }
+
+    if (best < 0) {
+        printf("  全都不通，先按原来的配置试\n");
+        return -1;
+    }
+
+    if (conf_write(g_nodes[best].prefix, "") != 0)
+        return -1;
+
+    return 0;
 }
 
 static void usage_update(void)
