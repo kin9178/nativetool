@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <time.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -432,38 +433,61 @@ static void dl_begin(size_t total)
     g_dl_draw = g_progress && isatty(STDOUT_FILENO);
 }
 
+static int term_cols(void)
+{
+    struct winsize ws;
+
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40)
+        return (int)ws.ws_col;
+    return 80;
+}
+
+/* 只在同一行重画：先 \r 回行首，再 \033[K 清掉本行残留 */
 static void dl_show(void)
 {
     double t  = now_sec();
     double el = t - g_dl_t0;
     double mb = (double)g_dl_got / 1048576.0;
     double sp = el > 0.05 ? mb / el : 0.0;
+    int cols = term_cols();
+    char line[256];
 
     if (g_dl_total > 0) {
         int pct = (int)(g_dl_got * 100 / g_dl_total);
         double left = (double)(g_dl_total - g_dl_got) / 1048576.0;
         int eta = sp > 0.005 ? (int)(left / sp + 0.5) : -1;
         double total_mb = (double)g_dl_total / 1048576.0;
+        int cells = cols - 54;
 
         if (pct > 100)
             pct = 100;
+        if (cells < 8)
+            cells = 8;
+        if (cells > 26)
+            cells = 26;
 
-        char bar[40];
-        int cells = 26, fill = pct * cells / 100;
-
+        char bar[32];
+        int fill = pct * cells / 100;
         for (int i = 0; i < cells; i++)
             bar[i] = i < fill ? '#' : '-';
         bar[cells] = '\0';
 
         if (eta >= 0)
-            printf("\r  [%s]%3d%%  %5.1f / %5.1f MB  %5.2f MB/s  剩 %2ds ",
-                   bar, pct, mb, total_mb, sp, eta);
+            snprintf(line, sizeof line,
+                     "  [%s]%3d%%  %5.1f / %5.1f MB  %5.2f MB/s  剩 %2ds",
+                     bar, pct, mb, total_mb, sp, eta);
         else
-            printf("\r  [%s]%3d%%  %5.1f / %5.1f MB  %5.2f MB/s      ",
-                   bar, pct, mb, total_mb, sp);
+            snprintf(line, sizeof line,
+                     "  [%s]%3d%%  %5.1f / %5.1f MB  %5.2f MB/s",
+                     bar, pct, mb, total_mb, sp);
     } else {
-        printf("\r  %7.1f MB  %5.2f MB/s          ", mb, sp);
+        snprintf(line, sizeof line, "  已下载 %5.1f MB   %5.2f MB/s", mb, sp);
     }
+
+    if (ui_color())
+        printf("\r%s\033[K", line);
+    else
+        printf("\r%-*s", cols > 1 ? cols - 1 : 60, line);
     fflush(stdout);
 }
 
@@ -477,19 +501,24 @@ static void dl_tick(size_t got)
     double t = now_sec();
     int done = g_dl_total > 0 && g_dl_got >= g_dl_total;
 
-    if (!done && t - g_dl_last < 0.2)
+    if (!done && t - g_dl_last < 0.15)
         return;
     g_dl_last = t;
     dl_show();
 }
 
+/* 结束后把这一行擦干净，让后面的“已更新”从同一行位置接着打 */
 static void dl_end(void)
 {
     if (!g_dl_draw)
         return;
 
-    dl_show();
-    printf("\n");
+    if (ui_color()) {
+        printf("\r\033[K");
+    } else {
+        int cols = term_cols();
+        printf("\r%-*s\r", cols > 1 ? cols - 1 : 60, "");
+    }
     fflush(stdout);
     g_dl_draw = 0;
 }
@@ -1467,7 +1496,7 @@ int cmd_update(int argc, char **argv)
     }
 
     g_updated = 1;
-    printf("  %s✓%s 已更新到 %s，重启生效\n",
+    printf("  %s✓%s 已更新到 %s\n",
            ui_c(UI_GRN), ui_c(UI_RST), latest);
     return 0;
 }

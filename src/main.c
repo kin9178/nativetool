@@ -242,8 +242,12 @@ static void restart_self(char **argv)
 
     if (nt_self_path(self, sizeof self) != 0)
         return;
-    printf("\n  %s↻%s 重启中...\n", ui_c(UI_DIM), ui_c(UI_RST));
+    printf("  %s↻%s 载入新版本...\n", ui_c(UI_DIM), ui_c(UI_RST));
+    fflush(stdout);
     execv(self, argv);
+
+    fprintf(stderr, "%s: execv(%s) 失败: %s\n", g_self, self, strerror(errno));
+    fprintf(stderr, "  新版本已经在磁盘上了，手动再运行一次即可。\n");
 }
 
 static int cmd_menu(void)
@@ -337,8 +341,12 @@ int main(int argc, char **argv)
         }
         return cmd_sleep(argv[2]);
     }
-    if (!strcmp(cmd, "update"))
-        return cmd_update(argc - 2, argv + 2);
+    if (!strcmp(cmd, "update")) {
+        int rc = cmd_update(argc - 2, argv + 2);
+        if (rc == 0 && nt_updated())
+            restart_self(argv);          /* 更新完立刻换成新版本 */
+        return rc;
+    }
     if (!strcmp(cmd, "nodes") || !strcmp(cmd, "--nodes"))
         return nt_pick_node(1);
     if (!strcmp(cmd, "version")) {
