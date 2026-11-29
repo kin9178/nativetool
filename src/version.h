@@ -2,7 +2,7 @@
 #define NT_VERSION_H
 
 /* 改版本号只需要改这里 */
-#define NT_VERSION "6.0.0"
+#define NT_VERSION "6.0.1"
 
 #if defined(__aarch64__)
 #define NT_ABI "arm64-v8a"

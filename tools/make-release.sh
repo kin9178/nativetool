@@ -85,22 +85,22 @@ for ABI in $ABIS; do
     L_NAME="nativetool-launcher-$ABI"
     P_NAME="paradise-loader"
     cp "$L_SRC" "dist/$L_NAME"
-    cp "$P_SRC" "dist/$P_NAME"
+    # 只用包，不单独发一份 10MB 的本体
     L_SUM="$(sha_of "dist/$L_NAME")"
-    P_SUM="$(sha_of "dist/$P_NAME")"
+    P_SUM="$(sha_of "$P_SRC")"
 
     # 单文件包：本体 + 版本 + 校验 + 公告 + 节点 全在一个文件里
     B_NAME="nativetool-bundle-$ABI"
-    if [ "${WITH_BUNDLE:-0}" != "1" ]; then
+    if [ "${WITH_BUNDLE:-1}" != "1" ]; then
         B_SUM=""
     elif command -v node >/dev/null 2>&1; then
-        node tools/build-bundle.js "dist/$P_NAME" "dist/$B_NAME" \
+        node tools/build-bundle.js "$P_SRC" "dist/$B_NAME" \
             "$PAYLOAD_VERSION" "$LAUNCHER_VERSION" "" \
             "$( [ -f notice.txt ] && echo notice.txt || echo /dev/null )" ""
     else
         echo "缺少 node，没法打包单文件" >&2; exit 1
     fi
-    if [ "${WITH_BUNDLE:-0}" = "1" ]; then B_SUM="$(sha_of "dist/$B_NAME")"; fi
+    if [ "${WITH_BUNDLE:-1}" = "1" ]; then B_SUM="$(sha_of "dist/$B_NAME")"; fi
 
     # 老版本（1.x 单文件）认下面这两行，让它能平滑升到引导器
     {
@@ -111,8 +111,10 @@ for ABI in $ABIS; do
 
     {
         echo "payload.version=$PAYLOAD_VERSION"
-        echo "payload.$ABI.url=$BASE/$P_NAME"
-        echo "payload.$ABI.sha256=$P_SUM"
+        if [ -z "$B_SUM" ]; then
+            echo "payload.$ABI.url=$BASE/$P_NAME"
+            echo "payload.$ABI.sha256=$P_SUM"
+        fi
         echo "launcher.version=$LAUNCHER_VERSION"
         echo "launcher.$ABI.url=$BASE/$L_NAME"
         echo "launcher.$ABI.sha256=$L_SUM"

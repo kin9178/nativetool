@@ -193,6 +193,19 @@ static int bundle_parse(bundle_t *b)
     return 0;
 }
 
+/* 裸本体：磁盘上直接是一个 ELF（没有 NTB1 包壳）也能认 */
+static int bundle_from_raw(bundle_t *b, const char *ver)
+{
+    memset(b, 0, sizeof *b);
+    b->raw = read_all(g_bundle, &b->rawlen);
+    if (!b->raw) return -1;
+    if (b->rawlen < 4 || memcmp(b->raw, "\x7f" "ELF", 4) != 0) { free(b->raw); b->raw = NULL; return -1; }
+    snprintf(b->pver, sizeof b->pver, "%s", ver ? ver : "");
+    b->payload = b->raw;
+    b->plen = b->rawlen;
+    return 0;
+}
+
 static void bundle_free(bundle_t *b)
 {
     free(b->raw);
@@ -575,8 +588,12 @@ int main(int argc, char **argv)
     free(mb);
 
     if (bundle_parse(&b) != 0) {
-        printf("  ! 下载下来的包解析失败\n");
-        return 1;
+        if (bundle_from_raw(&b, want) == 0) {
+            printf("  本体是裸 ELF（没有包壳），直接启动\n");
+        } else {
+            printf("  ! 下载下来的包解析失败\n");
+            return 1;
+        }
     }
     printf("  已存成 %s（%zu 字节，就这一个文件）\n", g_bundle, b.rawlen);
 
