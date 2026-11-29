@@ -26,6 +26,8 @@ ABIS="${ABIS:-arm64-v8a}"
 PAYLOAD_VERSION="$(sed -n 's/^#define NT_VERSION "\(.*\)"/\1/p' src/version.h | head -n1)"
 LAUNCHER_VERSION="$(sed -n 's/^#define NT_LAUNCHER_VERSION "\(.*\)"/\1/p' src/launcher.c | head -n1)"
 TAG="${TAG:-v$PAYLOAD_VERSION}"
+MIN_VERSION="$(sed -n 's/^min\.version=//p' policy.txt 2>/dev/null | head -n1)"
+MIN_VERSION="${MIN_VERSION:-$PAYLOAD_VERSION}"
 
 [ -n "$PAYLOAD_VERSION" ] || { echo "读不到 src/version.h 里的 NT_VERSION" >&2; exit 1; }
 [ -n "$LAUNCHER_VERSION" ] || { echo "读不到 src/launcher.c 里的 NT_LAUNCHER_VERSION" >&2; exit 1; }
@@ -86,6 +88,17 @@ for ABI in $ABIS; do
     fi
     P_ENC_SUM="$(sha_of "$P_ENC")"
 
+    # 单文件包：本体密文 + 版本 + 校验 + 公告 + 节点 全在一个文件里
+    B_NAME="nativetool-bundle-$ABI"
+    if command -v node >/dev/null 2>&1; then
+        node tools/build-bundle.js "dist/$P_NAME" "dist/$B_NAME" \
+            "$PAYLOAD_VERSION" "$LAUNCHER_VERSION" "$MIN_VERSION" \
+            "$( [ -f notice.txt ] && echo notice.txt || echo /dev/null )" ""
+    else
+        echo "缺少 node，没法打包单文件" >&2; exit 1
+    fi
+    B_SUM="$(sha_of "dist/$B_NAME")"
+
     # 老版本（1.x 单文件）认下面这两行，让它能平滑升到引导器
     {
         echo "version=$PAYLOAD_VERSION"
@@ -102,10 +115,15 @@ for ABI in $ABIS; do
         echo "launcher.version=$LAUNCHER_VERSION"
         echo "launcher.$ABI.url=$BASE/$L_NAME"
         echo "launcher.$ABI.sha256=$L_SUM"
+        echo "bundle.version=$PAYLOAD_VERSION"
+        echo "bundle.$ABI.url=$BASE/$B_NAME"
+        echo "bundle.$ABI.sha256=$B_SUM"
+        echo "min.version=$MIN_VERSION"
     } >> "$MANIFEST"
 
     printf '  %-12s 引导器 %7s B  %s\n' "$ABI" "$(wc -c < "$L_SRC" | tr -d ' ')" "$L_SUM"
     printf '  %-12s 本体   %7s B  %s\n' "$ABI" "$(wc -c < "$P_SRC" | tr -d ' ')" "$P_SUM"
+    printf '  %-12s 包     %7s B  %s\n' "$ABI" "$(wc -c < "dist/$B_NAME" | tr -d ' ')" "$B_SUM"
 done
 
 if [ -f policy.txt ]; then

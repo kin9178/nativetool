@@ -131,34 +131,33 @@ gh release create v1.1.1 dist/* --title 1.1.1 --notes "修了什么"
 
 没有 `gh` 就在网页上 `releases/new`，把 `dist/` 下 4 个文件拖上去。注意 `latest.txt` 名字别改。
 
-## 运行形态：本体就一个文件，且是密文
-
-磁盘上只会出现三样东西，都在 `.nativetool/` 里：
+## 运行形态：磁盘上只有一个文件
 
 ```
 /data/local/tmp/nativetool              引导器（唯一需要手动推的文件）
-/data/local/tmp/.nativetool/state       本体：一个文件，密文 + 版本号
-/data/local/tmp/.nativetool/notice.txt  公告缓存（纯文本）
-/data/local/tmp/.nativetool/conf        设置（换过节点才有）
+/data/local/tmp/.nativetool/bundle      就是这个包：本体密文 + 版本 + 校验 + 公告 + 节点
 ```
 
-`state` 是自制的小容器，头部是文本、后面跟原始密文字节：
+没有 `conf`、没有 `notice.txt`、没有 `payload.version` —— 全都在 `bundle` 一个文件里：
 
 ```
-NTST1
-payload.version=3.0.0
-launcher.version=2.0.0
-min.version=2.4.0
+NTB1
+payload.version=4.0.0
+launcher.version=3.0.0
+min.version=4.0.0
 payload.len=11504
+payload.sha256=3998d3fc...        ← 解密后明文的 sha256
+notice.len=229
+mirror=https://gh-proxy.com/
 
-<11504 字节 AES-256-CBC 密文，前 16 字节是 IV>
+<11504 字节 AES-256-CBC 密文（前 16 字节 IV）><229 字节公告>
 ```
 
-这样做的原因：以前是 `nativetool-payload` + `payload.version` + `min.version` + `launcher.version`
-四个散文件，删一个就打架；现在换版本、断网降级、强制更新都只动这一个文件，
-原子性靠 `rename` 保证（先写 `state.tmp.<pid>`，再 rename）。
+引导器启动时读这个包：先打公告、比版本、决定要不要下载新的包；
+要更新就整包下载（包本身有个 sha256 由清单提供），校验完 `rename` 覆盖，
+再解密包里的密文、核对明文 sha256，最后 memfd 执行。
 
-老版本升上来时，引导器会把散文件自动合并进 `state` 并删掉它们，只提示一行。
+节点选择也写在这个包的头部，所以不会多出第二个文件。
 
 ## 设备上更新
 

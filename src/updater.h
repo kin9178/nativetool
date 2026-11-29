@@ -72,6 +72,15 @@ int nt_download_verify_raw(const char *url, const char *dest, const char *expect
 /* 当前模式：NT_MODE_CLOUD / NT_MODE_CACHE */
 int nt_conf_mode(void);
 
+/* 关掉配置文件读写（引导器把所有状态都放进自己的单文件包里） */
+void nt_conf_persist_enable(int on);
+
+/* 当前生效的镜像前缀（没有则空串） */
+const char *nt_mirror_get(void);
+
+/* 一块内存的 sha256，输出 64 位小写十六进制（out 至少 65 字节） */
+void nt_sha256_hex(const unsigned char *p, size_t n, char out[65]);
+
 /* 取自身路径（/proc/self/exe），成功返回 0 */
 int nt_self_path(char *buf, size_t n);
 

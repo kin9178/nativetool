@@ -1000,9 +1000,26 @@ static void conf_load(void)
     fclose(f);
 }
 
+static int g_persist =
+#ifdef NT_PAYLOAD
+    0;      /* 本体不写任何配置：状态全在引导器的单文件包里 */
+#else
+    1;
+#endif
+
+void nt_conf_persist_enable(int on)
+{
+    g_persist = on ? 1 : 0;
+}
+
 static int conf_write(const char *mirror, const char *manifest)
 {
     char path[1200];
+
+    if (!g_persist) {
+        snprintf(g_mirror, sizeof g_mirror, "%s", mirror ? mirror : "");
+        return 0;
+    }
 
     if (conf_path(path, sizeof path) != 0) {
         fprintf(stderr, "%s: 找不到程序所在目录，写不了配置\n", g_prog);
@@ -1493,6 +1510,20 @@ int nt_download_verify(const char *url, const char *dest, const char *expect_sha
 const char *nt_manifest_url(void)
 {
     return manifest_url();
+}
+
+const char *nt_mirror_get(void)
+{
+    return g_mirror;
+}
+
+void nt_sha256_hex(const unsigned char *p, size_t n, char out[65])
+{
+    unsigned char d[32];
+    mbedtls_sha256(p, n, d, 0);
+    for (int i = 0; i < 32; i++)
+        snprintf(out + i * 2, 3, "%02x", d[i]);
+    out[64] = '\0';
 }
 
 void nt_apply_mirror(char *url, size_t n)
