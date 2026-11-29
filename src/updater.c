@@ -690,14 +690,201 @@ static int download_verify(const char *url, const char *dest, const char *expect
 /* 命令入口                                                             */
 /* ------------------------------------------------------------------ */
 
+/* ---- 更新源配置：<程序所在目录>/nativetool.conf ---- */
+
+static char g_mirror[512];
+static char g_conf_manifest[1200];
+static int  g_conf_loaded;
+
+static ssize_t self_path(char *buf, size_t n)
+{
+    ssize_t r = readlink("/proc/self/exe", buf, n - 1);
+    if (r <= 0)
+        return -1;
+    buf[r] = '\0';
+    return r;
+}
+
+static int conf_path(char *buf, size_t n)
+{
+    char self[1024];
+
+    if (self_path(self, sizeof self) < 0)
+        return -1;
+
+    char *slash = strrchr(self, '/');
+    if (!slash)
+        return -1;
+    *slash = '\0';
+
+    snprintf(buf, n, "%s/nativetool.conf", self);
+    return 0;
+}
+
+static void conf_load(void)
+{
+    if (g_conf_loaded)
+        return;
+    g_conf_loaded = 1;
+
+    char path[1200];
+    if (conf_path(path, sizeof path) != 0)
+        return;
+
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+
+    char line[1400];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+
+        char *p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '#' || !*p)
+            continue;
+
+        if (!strncmp(p, "mirror=", 7))
+            snprintf(g_mirror, sizeof g_mirror, "%s", p + 7);
+        else if (!strncmp(p, "manifest=", 9))
+            snprintf(g_conf_manifest, sizeof g_conf_manifest, "%s", p + 9);
+    }
+    fclose(f);
+}
+
+static int conf_write(const char *mirror, const char *manifest)
+{
+    char path[1200];
+
+    if (conf_path(path, sizeof path) != 0) {
+        fprintf(stderr, "%s: 找不到程序所在目录，写不了配置\n", g_prog);
+        return 1;
+    }
+
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "%s: 写不了 %s: %s\n", g_prog, path, strerror(errno));
+        return 1;
+    }
+    fprintf(f, "# nativetool 更新源配置（改完立即生效）\n");
+    fprintf(f, "# mirror= 是下载前缀，例如 https://gh-proxy.com/\n");
+    if (mirror && *mirror)
+        fprintf(f, "mirror=%s\n", mirror);
+    if (manifest && *manifest)
+        fprintf(f, "manifest=%s\n", manifest);
+    fclose(f);
+
+    g_conf_loaded = 0;
+    snprintf(g_mirror, sizeof g_mirror, "%s", mirror ? mirror : "");
+    snprintf(g_conf_manifest, sizeof g_conf_manifest, "%s", manifest ? manifest : "");
+
+    printf("\n  已保存: %s\n", path);
+    if (mirror && *mirror)
+        printf("  以后清单从 %s%s 取。\n", mirror, NT_MANIFEST_URL);
+    else
+        printf("  以后直连 github.com。\n");
+    return 0;
+}
+
 static const char *manifest_url(void)
 {
+    static char buf[2400];
+
     const char *e = getenv("NATIVETOOL_MANIFEST");
     if (e && *e)
         return e;
+
+    conf_load();
+    if (g_conf_manifest[0])
+        return g_conf_manifest;
+
+    const char *base = NT_MANIFEST_URL;
+    if (g_mirror[0] && *base) {
+        snprintf(buf, sizeof buf, "%s%s", g_mirror, base);
+        return buf;
+    }
     if (NT_MANIFEST_URL[0])
         return NT_MANIFEST_URL;
     return NULL;
+}
+
+/* 清单里的下载地址是 github.com 的，配了镜像就加前缀。 */
+static void apply_mirror(char *url, size_t n)
+{
+    conf_load();
+    if (!g_mirror[0])
+        return;
+
+    size_t ml = strlen(g_mirror);
+    if (!strncmp(url, g_mirror, ml))
+        return;
+
+    char tmp[2600];
+    snprintf(tmp, sizeof tmp, "%s%s", g_mirror, url);
+    snprintf(url, n, "%s", tmp);
+}
+
+int cmd_source(void)
+{
+    char line[256];
+
+    for (;;) {
+        conf_load();
+
+        printf("\n  更新源\n");
+        printf("  ────────────────────────────\n");
+        printf("  清单地址: %s%s\n",
+               g_conf_manifest[0] ? "" : (g_mirror[0] ? g_mirror : ""),
+               g_conf_manifest[0] ? g_conf_manifest : NT_MANIFEST_URL);
+        printf("  镜像前缀: %s\n", g_mirror[0] ? g_mirror : "（不用镜像，直连 GitHub）");
+        printf("\n");
+        printf("  1  直连 GitHub（需要能访问 github.com）\n");
+        printf("  2  gh-proxy.com 镜像（国内可直连，已实测）\n");
+        printf("  3  ghfast.top 镜像（国内可直连，已实测）\n");
+        printf("  4  自定义前缀\n");
+        printf("  0  返回\n");
+        printf("  请输入数字后回车: ");
+        fflush(stdout);
+
+        if (!fgets(line, sizeof line, stdin))
+            return 0;
+
+        switch (line[0]) {
+        case '0':
+        case 'q':
+        case '\n':
+            return 0;
+        case '1':
+            return conf_write("", "");
+        case '2':
+            return conf_write("https://gh-proxy.com/", "");
+        case '3':
+            return conf_write("https://ghfast.top/", "");
+        case '4': {
+            char pre[512];
+            printf("  输入前缀（例如 https://gh-proxy.com/）: ");
+            fflush(stdout);
+            if (!fgets(pre, sizeof pre, stdin))
+                return 0;
+            pre[strcspn(pre, "\r\n")] = '\0';
+            if (!pre[0]) {
+                printf("  没输入，取消。\n");
+                continue;
+            }
+            if (strncmp(pre, "https://", 8) != 0 && strncmp(pre, "http://", 7) != 0) {
+                printf("  前缀要以 http:// 或 https:// 开头。\n");
+                continue;
+            }
+            size_t pl = strlen(pre);
+            if (pre[pl - 1] != '/')
+                strncat(pre, "/", sizeof pre - pl - 1);
+            return conf_write(pre, "");
+        }
+        default:
+            printf("  只能输入 0-4。\n");
+        }
+    }
 }
 
 static void usage_update(void)
@@ -775,7 +962,7 @@ int cmd_update(int argc, char **argv)
         return 0;
     }
 
-    char key[64], dl_url[2048], sha[80];
+    char key[64], dl_url[2600], sha[80];
     snprintf(key, sizeof key, "%s.url", NT_ABI);
     if (manifest_get(mb.data, key, dl_url, sizeof dl_url) != 0) {
         snprintf(key, sizeof key, "url");
@@ -795,12 +982,12 @@ int cmd_update(int argc, char **argv)
     free(mb.data);
 
     char self[1024];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (n <= 0) {
+    if (self_path(self, sizeof self) < 0) {
         fprintf(stderr, "%s: 读不到 /proc/self/exe\n", g_prog);
         return 1;
     }
-    self[n] = '\0';
+
+    apply_mirror(dl_url, sizeof dl_url);
 
     char tmp[1200];
     snprintf(tmp, sizeof tmp, "%s.new.%d", self, (int)getpid());

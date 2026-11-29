@@ -108,23 +108,53 @@ gh release create v1.1.1 dist/* --title 1.1.1 --notes "修了什么"
 
 ## 设备上更新
 
-```bash
-# 三种方式，选一个
+清单地址**默认编在程序里**（`build.sh` 的 `MANIFEST_URL`），设备上直接：
 
-# A. 内置 TLS（推荐，不依赖设备上有 curl/wget）
-NATIVETOOL_MANIFEST=https://github.com/you/repo/releases/latest/download/latest.txt \
+```bash
+/data/local/tmp/nativetool update     # 或者进菜单按 2
+```
+
+想临时换源用环境变量，想永久换源进菜单按 4：
+
+```bash
+# 临时：把清单指到别处
+NATIVETOOL_MANIFEST=https://某镜像/https://github.com/you/repo/releases/latest/download/latest.txt \
   /data/local/tmp/nativetool update
 
-# B. 把清单地址编进去，之后直接 update
-MANIFEST_URL=https://github.com/you/repo/releases/latest/download/latest.txt ./build.sh
-/data/local/tmp/nativetool update
-
-# C. 设备端 shell 脚本（Termux / Magisk 环境有 curl 或 wget 时）
-NATIVETOOL_MANIFEST=https://github.com/you/repo/releases/latest/download/latest.txt \
-  sh update.sh
+# 设备端纯 shell（Termux / 有 curl 的环境，不依赖内置 TLS）
+NATIVETOOL_MANIFEST=https://... sh update.sh
 ```
 
 `update --check` 只比对版本不下载，适合放进定时任务。
+
+## 国内网络：换镜像
+
+直连 `github.com` 在国内经常不通。设备上进菜单按 **4（更新源）** 选镜像，
+设置写进程序同目录的 `nativetool.conf`：
+
+```
+mirror=https://gh-proxy.com/
+```
+
+镜像的工作方式就是拼前缀：
+
+```
+https://gh-proxy.com/https://github.com/owner/repo/releases/latest/download/latest.txt
+```
+
+本机实测（2026-11，不开代理）：
+
+| 前缀 | 清单 | 二进制 |
+| --- | --- | --- |
+| `https://gh-proxy.com/` | 200，1.4s | 200，582120 B，sha256 与清单一致 |
+| `https://ghfast.top/` | 200，1.6s | 200，sha256 一致 |
+| `https://ghproxy.net/` | 200，但 14s（慢） | 未测 |
+| `hub.gitmirror.com` / `ghproxy.cc` / `gh.llkk.cc` / `ghp.ci` | 连不上 | — |
+
+**安全代价必须说清楚**：走镜像时清单和二进制**都**从镜像来，镜像可以把两者一起改掉。
+这时 sha256 只防传输损坏，不防镜像作恶 —— 等于自己验证自己。
+信任实际落在镜像运营者身上，TLS 只能证明"你连的确实是 gh-proxy.com"。
+要真正防住，得让清单留在可信源、只让二进制走镜像，这个程序目前没做双源。
 
 ## 更新过程做了什么
 
@@ -167,10 +197,8 @@ GET latest.txt  ──►  解析 version / <abi>.url / <abi>.sha256
 
 ## 国内网络与私有仓库
 
-- **GitHub 下载在国内不稳**，Release 资源走 `objects.githubusercontent.com`，时快时慢。
-  常见做法是前面套一层镜像，例如 `https://gh-proxy.com/https://github.com/...`。
-  但要清楚代价：**镜像能改你的包**。如果清单和二进制都从同一个镜像拿，里面的 sha256 也一起被改，
-  校验就形同虚设。想稳就分开：清单走一条渠道（自己确认过），二进制走镜像。
+- **换镜像怎么配**：进菜单按 4，或者写 `nativetool.conf`，见上面「国内网络：换镜像」。
+  代价也已在那里写明：镜像能改你的包，清单和二进制同源时校验等于自己验证自己。
 - **私有仓库不行**。Release 资源对私有仓库要走 `api.github.com` 带 token，那种链接不能直接放客户端。
   非要私有就用带签名 URL 的对象存储，或者干脆把 token 编进去——但那等于把 token 发给每个拿到二进制的人，不建议。
 - **想防"仓库被黑"**：SHA-256 只能防传输损坏，防不了源头被改。要防这个得对二进制做签名

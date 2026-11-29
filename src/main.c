@@ -180,6 +180,7 @@ static void usage(void)
     printf("  ls [目录]         列出目录（默认当前目录）\n");
     printf("  sleep <秒>        休眠\n");
     printf("  update [选项]     从 GitHub 检查并自更新（--check / --force）\n");
+    printf("  source            切换更新源（直连 / 国内镜像）\n");
     printf("  version           版本号\n");
     printf("  help              本帮助\n\n");
     printf("示例: %s info\n", g_self);
@@ -197,6 +198,7 @@ static int cmd_menu(void)
         printf("  1  查看设备信息\n");
         printf("  2  检查并安装更新\n");
         printf("  3  查看帮助\n");
+        printf("  4  更新源（直连 / 国内镜像）\n");
         printf("  0  退出\n");
         printf("  请输入数字后回车（直接回车 = 1）: ");
         fflush(stdout);
@@ -214,6 +216,8 @@ static int cmd_menu(void)
             cmd_update(0, NULL);
         } else if (c == '3' || c == 'h') {
             usage();
+        } else if (c == '4' || c == 's') {
+            cmd_source();
         } else if (c == '0' || c == 'q' || c == 'Q') {
             return 0;
         } else {
@@ -260,6 +264,8 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "update"))
         return cmd_update(argc - 2, argv + 2);
+    if (!strcmp(cmd, "source"))
+        return cmd_source();
 
     if (!strcmp(cmd, "version")) {
         printf("%s %s (%s)\n", g_self, NT_VERSION, NT_ABI);
