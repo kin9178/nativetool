@@ -178,6 +178,27 @@ NATIVETOOL_MANIFEST=https://... sh update.sh
 
 `update --check` 只比对版本不下载，适合放进定时任务。
 
+## 强制更新
+
+仓库根目录 `policy.txt` 里的 `key=value` 会被并进 `latest.txt` 末尾，云端由此下发策略，
+改文件提交即可，不用重新编译：
+
+| 键 | 含义 |
+| --- | --- |
+| `min.version=2.4.0` | 本地本体版本低于它 → 必须更新成功才能运行，否则直接退出 |
+| `force=1` | 只要清单里有更新的版本，本次必须更新成功，不允许继续跑旧版 |
+
+引导器行为：
+
+1. 启动先拉清单，读 `min.version` / `force`，和本地 `.nativetool/payload.version` 比
+2. 命中强制条件 → **跳过本地缓存**，直接下载
+3. 下载/解密失败 → 打印「强制更新失败，这个版本已被淘汰」并 `exit 1`，不会退回旧版
+4. 成功 → 正常启动
+5. `min.version` 会缓存在 `.nativetool/min.version`，**断网时也照样拦截**
+   （否则拔网线就能绕过强制更新）
+
+不强制时一切照旧：能连上就更新，连不上就用本地缓存。
+
 ## 公告系统
 
 仓库根目录放一个 `notice.txt`，`tools/make-release.sh` 会把它一起放进 `dist/`，

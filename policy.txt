@@ -1,0 +1,5 @@
+# 强制更新策略：这些 key=value 会被 tools/make-release.sh 并进 latest.txt 末尾
+#   min.version=2.4.0   低于它的设备必须更新后才能运行
+#   force=1             只要清单里有更新的版本，本次必须更新成功
+# 改这里 → 提交 → CI 发版，设备下次启动就生效，不用重新编译
+min.version=2.4.0

@@ -27,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.3.0"
+#define NT_LAUNCHER_VERSION "1.4.0"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -36,6 +36,7 @@ static char g_state[1200];
 static char g_payload[1400];
 static char g_pver[1400];
 static char g_notice[1440];
+static char g_minver[1440];
 
 /* ------------------------------------------------------------------ */
 
@@ -113,11 +114,32 @@ static void setup_paths(const char *dir)
     snprintf(g_payload, sizeof g_payload, "%s/%s", g_state, NT_PAYLOAD_NAME);
     snprintf(g_pver, sizeof g_pver, "%s/payload.version", g_state);
     snprintf(g_notice, sizeof g_notice, "%s/notice.txt", g_state);
+    snprintf(g_minver, sizeof g_minver, "%s/min.version", g_state);
 }
 
 /* ------------------------------------------------------------------ */
 
 /* 清单里本体的地址：优先密文本体，没有就退回明文 */
+/* 读一个文本文件的第一行（去掉换行） */
+static void read_one_line(const char *path, char *out, size_t n)
+{
+    FILE *f = fopen(path, "rb");
+
+    if (n == 0)
+        return;
+    out[0] = 0;
+    if (!f)
+        return;
+
+    size_t r = fread(out, 1, n - 1, f);
+    fclose(f);
+    out[r] = 0;
+
+    char *p = strpbrk(out, "\r\n");
+    if (p)
+        *p = 0;
+}
+
 static int payload_src(const char *mb, char *url, size_t un, char *sha, size_t sn)
 {
     char key[160];
@@ -471,6 +493,14 @@ int main(int argc, char **argv)
         read_version(g_pver, have, sizeof have);
         snprintf(want, sizeof want, "%s", have);
 
+        char cmin[64] = "";
+        read_one_line(g_minver, cmin, sizeof cmin);
+        if (cmin[0] && have[0] && nt_cmp_version(have, cmin) < 0) {
+            fprintf(stderr, "%s: 当前 %s 低于最低可运行版本 %s，必须联网更新后才能运行\n",
+                    g_prog, have, cmin);
+            return 1;
+        }
+
         if (mode != NT_MODE_CLOUD && have[0] &&
             load_from_disk(want, sizeof want, &buf, &len) == 0) {
             fprintf(stderr, "%s: 取不到清单，用本地密文本体继续\n", g_prog);
@@ -493,6 +523,34 @@ int main(int argc, char **argv)
     char want[64] = "", url[2048] = "", sha[160] = "";
     nt_manifest_get(mb, "payload.version", want, sizeof want);
 
+    /* ---- 强制更新策略 ---- */
+    char minv[64] = "", fstr[16] = "", have0[64] = "";
+    int enforce = 0;
+
+    nt_manifest_get(mb, "min.version", minv, sizeof minv);
+    nt_manifest_get(mb, "force", fstr, sizeof fstr);
+    read_version(g_pver, have0, sizeof have0);
+
+    if (minv[0]) {
+        FILE *mf = fopen(g_minver, "wb");
+        if (mf) {
+            fwrite(minv, 1, strlen(minv), mf);
+            fclose(mf);
+        }
+    } else {
+        read_one_line(g_minver, minv, sizeof minv);
+    }
+
+    if (minv[0] && have0[0] && nt_cmp_version(have0, minv) < 0) {
+        printf("  强制更新：本地 %s 低于最低可运行版本 %s\n", have0, minv);
+        enforce = 1;
+    }
+    if (fstr[0] == '1' && have0[0] && want[0] &&
+        nt_cmp_version(have0, want) < 0) {
+        printf("  强制更新：更新源要求本次必须升到 %s\n", want);
+        enforce = 1;
+    }
+
     if (payload_src(mb, url, sizeof url, sha, sizeof sha) != 0) {
         free(mb);
         fprintf(stderr, "%s: 清单里没有本体的地址\n", g_prog);
@@ -504,7 +562,7 @@ int main(int argc, char **argv)
     int have = 0;
 
     /* ---- 1. 本地密文：版本够新就直接用 ---- */
-    if (mode != NT_MODE_CLOUD && !force) {
+    if (mode != NT_MODE_CLOUD && !force && !enforce) {
         char have_ver[64] = "";
 
         read_version(g_pver, have_ver, sizeof have_ver);
@@ -522,7 +580,8 @@ int main(int argc, char **argv)
             fflush(stdout);
             if (load_from_mem(url, sha, &buf, &len) != 0) {
                 free(mb);
-                fprintf(stderr, "%s: 云端本体下载/解密失败\n", g_prog);
+                fprintf(stderr, "%s: 云端本体下载/解密失败%s\n", g_prog,
+                        enforce ? "（强制更新，不能跳过）" : "");
                 return 1;
             }
             have = 1;
@@ -538,6 +597,12 @@ int main(int argc, char **argv)
                         have = 1;
                     else
                         fprintf(stderr, "%s: 本地密文解不开，改用云模式\n", g_prog);
+                } else if (enforce) {
+                    free(mb);
+                    fprintf(stderr, "%s: 强制更新失败，下载不了本体 %s\n",
+                            g_prog, want[0] ? want : "?");
+                    fprintf(stderr, "  这个版本已被淘汰，必须先联网更新。\n");
+                    return 1;
                 } else {
                     fprintf(stderr, "%s: 下载失败，改用云模式\n", g_prog);
                 }
@@ -546,7 +611,8 @@ int main(int argc, char **argv)
                     printf("  云取本体 %s（不落地）...\n", want[0] ? want : "?");
                     if (load_from_mem(url, sha, &buf, &len) != 0) {
                         free(mb);
-                        fprintf(stderr, "%s: 云端本体下载/解密失败\n", g_prog);
+                        fprintf(stderr, "%s: 云端本体下载/解密失败%s\n", g_prog,
+                                enforce ? "（强制更新，不能跳过）" : "");
                         return 1;
                     }
                     have = 1;

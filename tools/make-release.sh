@@ -108,6 +108,16 @@ for ABI in $ABIS; do
     printf '  %-12s 本体   %7s B  %s\n' "$ABI" "$(wc -c < "$P_SRC" | tr -d ' ')" "$P_SUM"
 done
 
+if [ -f policy.txt ]; then
+    while IFS= read -r line; do
+        case "$line" in
+            ""|"#"*) continue ;;
+            *=*) echo "$line" >> "$MANIFEST" ;;
+        esac
+    done < policy.txt
+    echo "策略  已并入清单（$(grep -cvE '^\s*(#|$)' policy.txt) 行）"
+fi
+
 if [ -f notice.txt ]; then
     cp notice.txt dist/notice.txt
     echo "公告 dist/notice.txt  $(wc -c < notice.txt | tr -d ' ') B"
