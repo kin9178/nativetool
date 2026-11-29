@@ -50,16 +50,33 @@ $NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang \
 ```bash
 adb push build/arm64-v8a/nativetool /data/local/tmp/
 adb shell chmod 755 /data/local/tmp/nativetool
-adb shell -t /data/local/tmp/nativetool      # 不带参数 = 菜单（1 设备信息 / 2 更新 / 3 帮助 / 0 退出）
+adb shell -t /data/local/tmp/nativetool      # 不带参数 → 菜单
 ```
 
-**不想记命令**：双击仓库里的 `一键运行.bat`（把它和下载下来的 `nativetool-arm64-v8a` 放同一个文件夹），
-它会自己找 adb、推送、进菜单。
+**0 个参数就能用到全部功能**，不带参数进的是引导器菜单：
 
-也可以 `./run.sh`（不带参数 = 菜单；`./run.sh info` 也可以）。
+```
+   nativetool
+  ──────────────────────────────
+   引导器  1.6.1
+   本体    2.6.1
+   模式    加密缓存
+   最低    2.4.0
 
-必须放 `/data/local/tmp`：它的 SELinux 上下文是 `shell_data_file`，`shell` 用户可执行。
-`/sdcard` 是 noexec 分区，放那里跑不起来。
+   1  启动（先检查更新，再运行本体）
+   2  只更新，不启动
+   3  选择下载节点（带测速）
+   4  版本信息
+   0  退出
+```
+
+按回车等于选 1。选 1 之后才进入本体自己的菜单（设备信息 / 更新 / 公告）。
+
+命令行的 `--update` / `--force` / `--nodes` / `--cloud` / `--version` 只是给脚本和熟手用的快捷方式，
+正常用不着。
+
+**不想记命令**：双击仓库里的 `一键运行.bat`（把它和 `nativetool` 放同一个文件夹），
+它会自己找 adb、推送、执行（不带参数，直接进菜单）。
 
 必须放 `/data/local/tmp`：它的 SELinux 上下文是 `shell_data_file`，`shell` 用户可执行。
 `/sdcard` 是 noexec 分区，放那里跑不起来。

@@ -27,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.6.0"
+#define NT_LAUNCHER_VERSION "1.6.1"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -446,6 +446,59 @@ static void print_version(int mode)
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* 不带参数时的入口菜单：所有功能都能用数字键走到                        */
+
+static int launcher_menu(int mode)
+{
+    char line[80];
+
+    for (;;) {
+        char have[64] = "", cmin[64] = "";
+
+        read_version(g_pver, have, sizeof have);
+        read_one_line(g_minver, cmin, sizeof cmin);
+
+        printf("\n   nativetool\n");
+        printf("  ──────────────────────────────\n");
+        printf("   引导器  %s\n", NT_LAUNCHER_VERSION);
+        printf("   本体    %s\n", have[0] ? have : "（未安装）");
+        printf("   模式    %s\n", mode == NT_MODE_CLOUD ? "云（不落地）" : "加密缓存");
+        if (cmin[0])
+            printf("   最低    %s\n", cmin);
+        printf("\n");
+        printf("   1  启动（先检查更新，再运行本体）\n");
+        printf("   2  只更新，不启动\n");
+        printf("   3  选择下载节点（带测速）\n");
+        printf("   4  版本信息\n");
+        printf("   0  退出\n");
+        printf("   选择: ");
+        fflush(stdout);
+
+        if (!fgets(line, sizeof line, stdin))
+            return -1;
+
+        switch (line[0]) {
+        case '0':
+        case 'q':
+            return -1;
+        case '\n':
+        case '1':
+            return 1;
+        case '2':
+            return 2;
+        case '3':
+            nt_cmd_nodes();
+            break;
+        case '4':
+            print_version(mode);
+            break;
+        default:
+            printf("   只能输入 0-4。\n");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     updater_set_prog(g_prog);
@@ -477,6 +530,14 @@ int main(int argc, char **argv)
     int mode = mode_override >= 0 ? mode_override : nt_conf_mode();
     if (mode != NT_MODE_CLOUD)
         mode = NT_MODE_ENCRYPTED;
+
+    if (argc == 1 && isatty(STDIN_FILENO)) {
+        int act = launcher_menu(mode);
+        if (act < 0)
+            return 0;
+        if (act == 2)
+            only_update = 1;
+    }
 
     if (show_nodes)
         return nt_cmd_nodes();
