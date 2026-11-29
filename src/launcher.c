@@ -1,612 +1,397 @@
 /*
- * launcher.c —— 引导器
+ * launcher.c —— 唯一需要安装的那个文件
  *
- * 不带参数启动（全自动）：
+ * 顺序固定：
+ *   1. 测速，选节点
+ *   2. 取清单
+ *   3. 引导器自己要不要更新（要就换掉自己再重新载入）
+ *   4. 取免责声明并打印
+ *   5. 本体：本地 sha256 与清单一致就直接跑，否则下载覆盖
+ *   6. 运行本体
  *
- *   [1] 公告      从本地包里读，秒出
- *   [2] 节点      并发测速，自动选最快的
- *   [3] 清单      拉 latest.txt
- *   [4] 自更新    引导器有新版本就下载，然后 exec 新版本自己
- *   [5] 本体      下载包 → 覆盖本地包 → 校验 → memfd 执行
- *
- * 磁盘上只有一个文件：
- *
- *   <程序目录>/.nativetool/bundle
- *
- * 它同时装着：本体、本体版本、引导器版本、最低版本、公告、当前节点。
- * 没有 conf、没有 notice.txt、没有 payload.version —— 全部在这一个包里。
- *
- * 包的格式（文本头 + 二进制体）：
- *
- *   NTB1\n
- *   payload.version=4.0.0\n
- *   launcher.version=3.0.0\n
- *   min.version=（空，保留字段）
- *   payload.len=11504\n
- *   payload.sha256=<64 hex>\n      ← 解密后明文的 sha256
- *   notice.len=230\n
- *   mirror=https://gh-proxy.com/\n
- *   \n
- *   <payload.len 字节本体><notice.len 字节公告>
+ * 磁盘上只留一个文件：<程序目录>/.nativetool/payload
  */
-
 #define _GNU_SOURCE
+
+#include "manifest.h"
+#include "net.h"
+#include "ui.h"
+#include "util.h"
+#include "version.h"
+
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/types.h>
 #include <unistd.h>
 
-#include "updater.h"
-#include "version.h"
+#include <sys/stat.h>
 
-#ifndef SYS_memfd_create
-#  ifdef __NR_memfd_create
-#    define SYS_memfd_create __NR_memfd_create
-#  endif
-#endif
-
-#define NT_LAUNCHER_VERSION "3.0.1"
-#define NT_BUNDLE_MAGIC     "NTB1"
-#define NT_BUNDLE_MAX       (64L << 20)
-
-static const char *g_prog = "nativetool";
-
+static char g_self[1200];
 static char g_dir[1024];
-static char g_state[1200];
-static char g_bundle[1400];
+static char g_state[1100];
+static char g_payload[1200];
 
-/* ------------------------------------------------------------------ */
-/* 小工具                                                              */
+static int g_force, g_quiet, g_no_notice, g_offline;
+static int g_want_node = -1;
 
-static const char *self_path(void)
+static void usage(void)
 {
-    static char p[1024];
-    if (nt_self_path(p, sizeof p) != 0) p[0] = '\0';
-    return p;
+    printf("\n  用法: nativetool [选项] [-- 本体参数...]\n\n"
+           "    --nodes, -N     只测速，不下载\n"
+           "    --node N        直接指定节点（1-%d）\n"
+           "    --force         不管本地，重新下载本体\n"
+           "    --offline       不联网，直接跑本地本体\n"
+           "    --no-notice     不显示免责声明\n"
+           "    --quiet         不画进度条\n"
+           "    --version, -v   版本号\n"
+           "    --help, -h      这份帮助\n\n", nt_node_count());
 }
 
+static void die(const char *msg)
+{
+    ui_fail(msg);
+    exit(1);
+}
 
 static int mkdir_p(const char *path)
 {
-    char tmp[1400];
-    size_t n = strlen(path);
-    if (n >= sizeof tmp) return -1;
-    memcpy(tmp, path, n + 1);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-            *p = '/';
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s", path);
+
+    for (char *q = tmp + 1; *q; q++) {
+        if (*q == '/') {
+            *q = '\0';
+            mkdir(tmp, 0700);
+            *q = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+        return -1;
     return 0;
 }
 
 static void setup_paths(void)
 {
-    if (nt_self_path(g_dir, sizeof g_dir) != 0) snprintf(g_dir, sizeof g_dir, "/data/local/tmp");
-    else {
-        char *slash = strrchr(g_dir, '/');
-        if (slash) *slash = '\0';
-    }
-    snprintf(g_state, sizeof g_state, "%s/" NT_STATE_DIR, g_dir);
-    snprintf(g_bundle, sizeof g_bundle, "%s/bundle", g_state);
-}
+    if (nt_self_path(g_self, sizeof g_self) != 0)
+        die("读不到自己的路径（/proc/self/exe）");
 
-static unsigned char *read_all(const char *path, size_t *len)
-{
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
-    if (st.st_size <= 0 || st.st_size > NT_BUNDLE_MAX) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    unsigned char *buf = malloc((size_t)st.st_size);
-    if (!buf) { fclose(f); return NULL; }
-    size_t rd = fread(buf, 1, (size_t)st.st_size, f);
-    fclose(f);
-    if (rd != (size_t)st.st_size) { free(buf); return NULL; }
-    *len = rd;
-    return buf;
-}
-
-/* ------------------------------------------------------------------ */
-/* 本地包                                                              */
-
-typedef struct {
-    char pver[64];
-    char lver[64];
-    char minv[64];
-    char mirror[512];
-    char psha[80];
-    size_t plen;
-    size_t nlen;
-    unsigned char *raw;
-    size_t rawlen;
-    const unsigned char *payload;
-    const char *notice;
-} bundle_t;
-
-static void hdr_get(const char *hdr, const char *key, char *out, size_t n)
-{
-    size_t klen = strlen(key);
-    const char *p = hdr;
-    out[0] = '\0';
-    while (p && *p) {
-        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
-            const char *v = p + klen + 1;
-            const char *e = strchr(v, '\n');
-            size_t len = e ? (size_t)(e - v) : strlen(v);
-            if (len >= n) len = n - 1;
-            memcpy(out, v, len);
-            out[len] = '\0';
-            return;
-        }
-        p = strchr(p, '\n');
-        if (p) p++;
-    }
-}
-
-static int bundle_parse(bundle_t *b)
-{
-    memset(b, 0, sizeof *b);
-    unsigned char *raw = read_all(g_bundle, &b->rawlen);
-    if (!raw) return -1;
-    b->raw = raw;
-
-    if (b->rawlen < 8 || memcmp(raw, NT_BUNDLE_MAGIC, 4) != 0) return -1;
-
-    const char *hdr = (const char *)raw + 4;
-    const char *blank = strstr(hdr, "\n\n");
-    if (!blank) return -1;
-    size_t hlen = (size_t)(blank - hdr);
-    if (hlen > 8192) return -1;
-
-    char hdrbuf[8192];
-    memcpy(hdrbuf, hdr, hlen);
-    hdrbuf[hlen] = '\0';
-    const char *h = hdrbuf;
-    if (*h == '\n') h++;
-
-    hdr_get(h, "payload.version", b->pver, sizeof b->pver);
-    hdr_get(h, "launcher.version", b->lver, sizeof b->lver);
-    hdr_get(h, "min.version", b->minv, sizeof b->minv);
-    hdr_get(h, "mirror", b->mirror, sizeof b->mirror);
-    hdr_get(h, "payload.sha256", b->psha, sizeof b->psha);
-    char tmp[32];
-    hdr_get(h, "payload.len", tmp, sizeof tmp);
-    b->plen = (size_t)strtoul(tmp, NULL, 10);
-    hdr_get(h, "notice.len", tmp, sizeof tmp);
-    b->nlen = (size_t)strtoul(tmp, NULL, 10);
-
-    const unsigned char *body = (const unsigned char *)blank + 2;
-    size_t off = (size_t)(body - raw);
-    if (b->plen == 0 || off + b->plen + b->nlen > b->rawlen) return -1;
-
-    b->payload = body;
-    b->notice = (const char *)(body + b->plen);
-    return 0;
-}
-
-/* 裸本体：磁盘上直接是一个 ELF（没有 NTB1 包壳）也能认 */
-static int bundle_from_raw(bundle_t *b, const char *ver)
-{
-    memset(b, 0, sizeof *b);
-    b->raw = read_all(g_bundle, &b->rawlen);
-    if (!b->raw) return -1;
-    if (b->rawlen < 4 || memcmp(b->raw, "\x7f" "ELF", 4) != 0) { free(b->raw); b->raw = NULL; return -1; }
-    snprintf(b->pver, sizeof b->pver, "%s", ver ? ver : "");
-    b->payload = b->raw;
-    b->plen = b->rawlen;
-    return 0;
-}
-
-static void bundle_free(bundle_t *b)
-{
-    free(b->raw);
-    b->raw = NULL;
-}
-
-static int bundle_rewrite_mirror(const char *prefix)
-{
-    bundle_t b;
-    if (bundle_parse(&b) != 0) return -1;
-
-    char hdr[8192];
-    int hl = snprintf(hdr, sizeof hdr,
-                      NT_BUNDLE_MAGIC "\n"
-                      "payload.version=%s\n"
-                      "launcher.version=%s\n"
-                      "min.version=%s\n"
-                      "payload.len=%zu\n"
-                      "payload.sha256=%s\n"
-                      "notice.len=%zu\n"
-                      "mirror=%s\n"
-                      "\n",
-                      b.pver, b.lver, "", b.plen, b.psha, b.nlen, prefix ? prefix : "");
-    if (hl <= 0) { bundle_free(&b); return -1; }
-
-    char tmp[1500];
-    snprintf(tmp, sizeof tmp, "%s.tmp.%d", g_bundle, (int)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { bundle_free(&b); return -1; }
-    int ok = fwrite(hdr, 1, (size_t)hl, f) == (size_t)hl
-             && fwrite(b.payload, 1, b.plen, f) == b.plen
-             && (b.nlen == 0 || fwrite(b.notice, 1, b.nlen, f) == b.nlen);
-    fclose(f);
-    bundle_free(&b);
-    if (!ok) { unlink(tmp); return -1; }
-    chmod(tmp, 0600);
-    if (rename(tmp, g_bundle) != 0) { unlink(tmp); return -1; }
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* 公告                                                                */
-
-static void notice_box(const char *txt, size_t nlen, const char *tag)
-{
-    if (!txt || nlen == 0) return;
-    while (nlen > 0 && (txt[nlen - 1] == '\n' || txt[nlen - 1] == '\r')) nlen--;
-    if (nlen == 0) return;
-
-    printf("\n  ┌─ 免责声明");
-    if (tag && tag[0]) printf("（%s）", tag);
-    printf(" ─────────────────────────\n");
-    size_t start = 0;
-    while (start < nlen) {
-        size_t end = start;
-        while (end < nlen && txt[end] != '\n') end++;
-        printf("  │ ");
-        fwrite(txt + start, 1, end - start, stdout);
-        printf("\n");
-        if (end < nlen) end++;
-        start = end;
-    }
-    printf("  └──────────────────────────────────────────\n");
-}
-
-/* ------------------------------------------------------------------ */
-/* 执行本体                                                            */
-
-static int looks_like_elf(const unsigned char *p, size_t n)
-{
-    return n > 16 && p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F';
-}
-
-static int decode(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen)
-{
-    if (!looks_like_elf(in, inlen))
-        return -1;
-
-    unsigned char *c = malloc(inlen);
-    if (!c) return -1;
-    memcpy(c, in, inlen);
-    *out = c; *outlen = inlen;
-    return 0;
-}
-
-static int exec_mem(const unsigned char *buf, size_t len, char **argv)
-{
-    int fd = -1;
-#ifdef SYS_memfd_create
-    fd = (int)syscall(SYS_memfd_create, "nativetool-payload", 0);
-#endif
-    if (fd >= 0) {
-        size_t off = 0;
-        int wok = 1;
-        while (off < len) {
-            ssize_t w = write(fd, buf + off, len - off);
-            if (w <= 0) { wok = 0; break; }
-            off += (size_t)w;
-        }
-        if (wok && lseek(fd, 0, SEEK_SET) >= 0) {
-            char path[64];
-            snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-            execv(path, argv);
-        }
-        close(fd);
-    }
-
-    /* memfd 不行就落地再执行（Android 10+ W^X 兜底） */
-    char tmp[1500];
-    snprintf(tmp, sizeof tmp, "%s/run.%d", g_state, (int)getpid());
-    int f = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0700);
-    if (f < 0) { printf("  ! 写不出临时文件: %s\n", strerror(errno)); return -1; }
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(f, buf + off, len - off);
-        if (w <= 0) { close(f); unlink(tmp); return -1; }
-        off += (size_t)w;
-    }
-    close(f);
-    execv(tmp, argv);
-    unlink(tmp);
-    return -1;
-}
-
-static char **build_argv(int argc, char **argv)
-{
-    char **nargv = malloc(sizeof(char *) * (size_t)(argc + 2));
-    if (!nargv) return NULL;
-    int j = 1;
-    nargv[0] = (char *)g_prog;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--force") == 0) continue;
-        nargv[j++] = argv[i];
-    }
-    nargv[j] = NULL;
-    return nargv;
-}
-
-static int run_bundle(bundle_t *b, int argc, char **argv)
-{
-    unsigned char *plain = NULL;
-    size_t plen = 0;
-    if (decode(b->payload, b->plen, &plain, &plen) != 0) {
-        const unsigned char *q = b->payload;
-        printf("  ! 解不开本体：%zu 字节，开头 %02x %02x %02x %02x（应为 7f 45 4c 46）\n",
-               b->plen, q[0], q[1], q[2], q[3]);
-        return -1;
-    }
-    if (b->psha[0]) {
-        char got[80];
-        nt_sha256_hex(plain, plen, got);
-        if (strcmp(got, b->psha) != 0) {
-            printf("  ! 本体校验失败（%s != %s），拒绝运行\n", got, b->psha);
-            free(plain);
-            return -1;
-        }
-    }
-    char **nargv = build_argv(argc, argv);
-    if (!nargv) { free(plain); return -1; }
-    int rc = exec_mem(plain, plen, nargv);
-    printf("  ! 起不来（%s）\n", strerror(errno));
-    free(nargv);
-    free(plain);
-    return rc;
-}
-
-/* ------------------------------------------------------------------ */
-/* 自更新                                                              */
-
-static int self_update(const char *mb)
-{
-    char want[64];
-    nt_manifest_get(mb, "launcher.version", want, sizeof want);
-    if (!want[0]) return 0;
-    if (nt_cmp_version(NT_LAUNCHER_VERSION, want) >= 0) return 0;
-
-    char key[96];
-    char url[1024];
-    char sha[80];
-    snprintf(key, sizeof key, "launcher.%s.url", NT_ABI);
-    nt_manifest_get(mb, key, url, sizeof url);
-    snprintf(key, sizeof key, "launcher.%s.sha256", NT_ABI);
-    nt_manifest_get(mb, key, sha, sizeof sha);
-    if (!url[0] || !sha[0]) return 0;
-
-    nt_apply_mirror(url, sizeof url);
-    printf("\n  引导器有新版本 %s，正在更新...\n", want);
-    if (nt_download_verify(url, self_path(), sha) != NT_DL_OK) return 0;
-    printf("  引导器已更新，直接重启进新版本\n");
-    return 1;
-}
-
-static int restart_self(int argc, char **argv)
-{
-    const char *self = self_path();
-    if (!self || !self[0]) return -1;
-    char **nargv = malloc(sizeof(char *) * (size_t)(argc + 2));
-    if (!nargv) return -1;
-    nargv[0] = (char *)self;
-    int j = 1;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--force") == 0) continue;
-        nargv[j++] = argv[i];
-    }
-    nargv[j] = NULL;
-    execv(self, nargv);
-    free(nargv);
-    return -1;
-}
-
-/* ------------------------------------------------------------------ */
-/* 主流程                                                              */
-
-static void print_version(void)
-{
-    bundle_t b;
-    printf("  nativetool 引导器 %s，本体 ", NT_LAUNCHER_VERSION);
-    if (bundle_parse(&b) == 0) {
-        printf("%s（包 %zu 字节）\n", b.pver[0] ? b.pver : "未知", b.rawlen);
-        bundle_free(&b);
+    char *slash = strrchr(g_self, '/');
+    if (slash) {
+        size_t n = (size_t)(slash - g_self);
+        if (n >= sizeof g_dir)
+            n = sizeof g_dir - 1;
+        memcpy(g_dir, g_self, n);
+        g_dir[n] = '\0';
     } else {
-        printf("未安装\n");
+        snprintf(g_dir, sizeof g_dir, ".");
     }
+
+    snprintf(g_state, sizeof g_state, "%s/.nativetool", g_dir);
+    snprintf(g_payload, sizeof g_payload, "%s/payload", g_state);
 }
 
-static void usage(void)
+/* ------------------------------------------------------------------ */
+/* 1. 选节点                                                           */
+/* ------------------------------------------------------------------ */
+
+static int choose_node(void)
 {
-    printf("用法: %s [选项] [本体参数...]\n\n", g_prog);
-    printf("不带任何参数启动，自动完成：公告 → 测速选节点 → 更新引导器 → 更新本体 → 运行\n\n");
-    printf("  0    交互菜单（等同不带参数）\n");
-    printf("  1    先更新，再进本体菜单\n");
-    printf("  2    只更新，不启动\n");
-    printf("  3    下载节点（带测速）\n");
-    printf("  4    版本信息\n");
-    printf("  5    帮助\n\n");
-    printf("选项:\n");
-    printf("  --force          强制重新下载本体\n");
-    printf("  --cloud          本体直接从内存 execve，不落盘\n");
-    printf("  --disk           本体解出来后写磁盘再跑（默认内存执行）\n");
-    printf("  --no-node-test   跳过测速，直接用包里记着的节点\n");
-    printf("  --version        只打印版本\n");
-    printf("  -h, --help       这个帮助\n\n");
-    printf("只有一个文件：%s\n", g_bundle);
-    printf("（本体 / 本体版本 / 引导器版本 / 最低版本 / 公告 / 节点 全在里面）\n");
+    int n = nt_node_count();
+    int ms[8], kind[8], err[8];
+
+    printf("\n  %s正在测速（最多 4 秒）…%s\n", ui_c(UI_DIM), ui_c(UI_RESET));
+    nt_nodes_probe(ms, kind, err);
+
+    int best = -1, best_ms = 1 << 30;
+    for (int i = 0; i < n; i++) {
+        if (ms[i] >= 0 && ms[i] < best_ms) {
+            best = i;
+            best_ms = ms[i];
+        }
+    }
+
+    printf("\n");
+    for (int i = 0; i < n; i++)
+        ui_node_line(i + 1, nt_node_at(i)->name, ms[i], kind[i], err[i],
+                     i == best, i == g_want_node);
+    printf("\n");
+
+    if (g_want_node >= 0 && g_want_node < n)
+        return g_want_node;
+
+    if (!ui_tty()) {
+        if (best < 0)
+            die("所有节点都不通：检查网络或 VPN");
+        return best;
+    }
+
+    if (best >= 0)
+        printf("  %s选择节点 [1-%d]（回车 = %d %s）：%s", ui_c(UI_DIM), n,
+               best + 1, nt_node_at(best)->name, ui_c(UI_RESET));
+    else
+        printf("  %s选择节点 [1-%d]：%s", ui_c(UI_DIM), n, ui_c(UI_RESET));
+    fflush(stdout);
+
+    char line[64];
+    if (fgets(line, sizeof line, stdin)) {
+        int v = atoi(line);
+        if (v >= 1 && v <= n)
+            return v - 1;
+    }
+
+    if (best < 0)
+        die("所有节点都不通：检查网络或 VPN");
+    printf("\n");
+    return best;
 }
+
+static void show_nodes_only(void)
+{
+    int n = nt_node_count();
+    int ms[8], kind[8], err[8];
+
+    printf("\n  %s测速中…%s\n\n", ui_c(UI_DIM), ui_c(UI_RESET));
+    nt_nodes_probe(ms, kind, err);
+
+    int best = -1, best_ms = 1 << 30;
+    for (int i = 0; i < n; i++) {
+        if (ms[i] >= 0 && ms[i] < best_ms) {
+            best = i;
+            best_ms = ms[i];
+        }
+    }
+    for (int i = 0; i < n; i++)
+        ui_node_line(i + 1, nt_node_at(i)->name, ms[i], kind[i], err[i], i == best, 0);
+    printf("\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. 清单                                                             */
+/* ------------------------------------------------------------------ */
+
+static char *fetch_manifest(int node)
+{
+    const char *env = getenv("NT_MANIFEST_URL");
+    char url[2048];
+
+    snprintf(url, sizeof url, "%s", (env && *env) ? env : nt_manifest_default());
+    nt_url_with_node(url, sizeof url, node);
+
+    printf("  %s清单%s %s\n", ui_c(UI_DIM), ui_c(UI_RESET), url);
+
+    char *text = nt_fetch_text(url);
+    if (!text)
+        die("取不到清单：网络不通，或这个节点挂了");
+
+    char ver[64];
+    if (nt_manifest_parse(text, "version", ver, sizeof ver) == 0)
+        printf("  %s线上版本%s %s\n\n", ui_c(UI_DIM), ui_c(UI_RESET), ver);
+
+    return text;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. 引导器自更新                                                      */
+/* ------------------------------------------------------------------ */
+
+static void maybe_self_update(const char *mf, int node, char **argv)
+{
+    if (getenv("NT_SELF_UPDATED"))
+        return;
+
+    char ver[64], url[2048], sha[80];
+    char ku[96], ks[96];
+
+    if (nt_manifest_parse(mf, "launcher.version", ver, sizeof ver) != 0)
+        return;
+    if (nt_cmp_version(ver, NT_LAUNCHER_VERSION) <= 0)
+        return;
+
+    snprintf(ku, sizeof ku, "launcher.url.%s", NT_ABI);
+    snprintf(ks, sizeof ks, "launcher.sha256.%s", NT_ABI);
+    if (nt_manifest_parse(mf, ku, url, sizeof url) != 0 ||
+        nt_manifest_parse(mf, ks, sha, sizeof sha) != 0) {
+        ui_warn("清单里没有启动器的下载地址，跳过自更新");
+        return;
+    }
+
+    nt_url_with_node(url, sizeof url, node);
+
+    printf("  %s发现启动器新版 %s（当前 %s）%s\n", ui_c(UI_GREEN), ver,
+           NT_LAUNCHER_VERSION, ui_c(UI_RESET));
+
+    if (nt_download_file(url, g_self, sha, 1) != 0) {
+        ui_warn("启动器更新失败，先用当前版本继续");
+        return;
+    }
+
+    ui_ok("启动器已更新，重新载入");
+    setenv("NT_SELF_UPDATED", "1", 1);
+    execv(g_self, argv);
+    ui_warn("重新载入失败，继续运行");
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. 免责声明                                                          */
+/* ------------------------------------------------------------------ */
+
+static void show_notice(const char *mf, int node)
+{
+    if (g_no_notice)
+        return;
+
+    char url[2048];
+    if (nt_manifest_parse(mf, "notice.url", url, sizeof url) != 0)
+        return;
+
+    nt_url_with_node(url, sizeof url, node);
+
+    char *txt = nt_fetch_text(url);
+    if (!txt)
+        return;
+
+    ui_box("免责声明", txt, strlen(txt));
+    free(txt);
+}
+
+/* ------------------------------------------------------------------ */
+/* 5. 本体                                                             */
+/* ------------------------------------------------------------------ */
+
+static void ensure_payload(const char *mf, int node)
+{
+    char ver[64] = { 0 }, url[2048] = { 0 }, sha[80] = { 0 };
+    char ku[96], ks[96];
+
+    snprintf(ku, sizeof ku, "url.%s", NT_ABI);
+    snprintf(ks, sizeof ks, "sha256.%s", NT_ABI);
+
+    nt_manifest_parse(mf, "version", ver, sizeof ver);
+    if (nt_manifest_parse(mf, ku, url, sizeof url) != 0 ||
+        nt_manifest_parse(mf, ks, sha, sizeof sha) != 0)
+        die("清单不完整：缺 url 或 sha256");
+
+    nt_url_with_node(url, sizeof url, node);
+
+    char have[65];
+    if (!g_force && nt_sha256_file(g_payload, have) == 0 && !strcmp(have, sha)) {
+        printf("  %s本体%s %s（已是最新）\n", ui_c(UI_DIM), ui_c(UI_RESET), ver);
+        return;
+    }
+
+    if (g_offline)
+        die("本地没有可用本体，而你指定了 --offline");
+
+    printf("  %s下载本体 %s…%s\n", ui_c(UI_DIM), ver, ui_c(UI_RESET));
+
+    if (nt_download_file(url, g_payload, sha, 1) != 0)
+        die("本体下载失败（网络断了，或 sha256 对不上）");
+
+    ui_ok("本体已就绪");
+}
+
+/* ------------------------------------------------------------------ */
+/* 6. 运行                                                             */
+/* ------------------------------------------------------------------ */
+
+static void run_payload(char **fwd, int nfwd)
+{
+    if (nt_check_elf(g_payload, 0) != 0)
+        die("本地本体不是可执行文件");
+
+    char **nargv = calloc((size_t)nfwd + 2, sizeof *nargv);
+    if (!nargv)
+        die("内存不够");
+
+    nargv[0] = g_payload;
+    for (int i = 0; i < nfwd; i++)
+        nargv[i + 1] = fwd[i];
+
+    printf("\n  %s启动%s %s\n\n", ui_c(UI_DIM), ui_c(UI_RESET), g_payload);
+    fflush(stdout);
+
+    nt_exec_file(g_payload, nargv);
+    int err = errno;
+
+    /* 私有目录被禁止 exec（W^X）时，只在内存里跑 */
+    if (err == EACCES || err == EPERM) {
+        size_t len = 0;
+        unsigned char *data = nt_read_file(g_payload, &len);
+        if (data) {
+            ui_warn("目录不允许执行，改在内存里运行");
+            nt_exec_mem(data, len, g_state, nargv);
+        }
+    }
+
+    printf("  起不来：%s\n", strerror(err));
+    exit(1);
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(int argc, char **argv)
 {
-    setup_paths();
-    updater_set_prog(g_prog);
-    nt_conf_persist_enable(0);
-
-    int mode = -1;
-    int force = 0;
-    int only_update = 0;
-    int no_node_test = 0;
-    char *body_args[32];
-    int body_n = 0;
+    char *fwd[32];
+    int nfwd = 0;
 
     for (int i = 1; i < argc; i++) {
-        const char *a = argv[i];
-        if (strcmp(a, "--force") == 0) force = 1;
-        else if (strcmp(a, "--cloud") == 0) { /* 内存执行本来就是默认 */ }
-        else if (strcmp(a, "--disk") == 0) { /* 已废弃，保留兼容 */ }
-        else if (strcmp(a, "--no-node-test") == 0) no_node_test = 1;
-        else if (strcmp(a, "--version") == 0) { print_version(); return 0; }
-        else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(); return 0; }
-        else if (strcmp(a, "--update") == 0) only_update = 1;
-        else if (strcmp(a, "--nodes") == 0 || strcmp(a, "-N") == 0) { nt_cmd_nodes(); return 0; }
-        else if (a[0] >= '0' && a[0] <= '5' && a[1] == '\0') mode = a[0] - '0';
-        else body_args[body_n++] = argv[i];
-    }
-    body_args[body_n] = NULL;
-    if (mode == 2) only_update = 1;
-    if (mode == 3) { nt_cmd_nodes(); return 0; }
-    if (mode == 4) { print_version(); return 0; }
-    if (mode == 5) { usage(); return 0; }
-
-    /* ---------- [1] 公告：包里带着，秒出 ---------- */
-    bundle_t b;
-    int have = (bundle_parse(&b) == 0);
-    if (have) {
-        notice_box(b.notice, b.nlen, b.pver);
-        printf("\n  本地本体 %s，引导器 %s\n",
-               b.pver[0] ? b.pver : "未知", NT_LAUNCHER_VERSION);
-    } else {
-        printf("\n  第一次运行，本地还没有包\n");
-    }
-
-    if (mkdir_p(g_state) != 0) {
-        printf("  ! 目录不可写：%s\n", g_state);
-        if (have) { int rc = run_bundle(&b, argc, argv); bundle_free(&b); return rc; }
-        return 1;
-    }
-
-    /* ---------- [2] 测速选节点 ---------- */
-    if (!no_node_test) {
-        nt_autoselect_node();
-        const char *cur = nt_mirror_get();
-        if (have && strcmp(cur ? cur : "", b.mirror) != 0)
-            bundle_rewrite_mirror(cur ? cur : "");
-    }
-
-    /* ---------- [3] 清单 ---------- */
-    const char *mu = nt_manifest_url();
-    printf("\n[3] 清单 %s\n", mu ? mu : "(未设置)");
-
-    char *mb = (mu && mu[0]) ? nt_fetch_text(mu) : NULL;
-    if (!mb) {
-        printf("  ! 拉不到清单：网络不通或当前节点失效\n");
-        printf("  换节点重试：./nativetool --nodes\n");
-        if (b.raw) bundle_free(&b);
-        return 1;
-    }
-    size_t mblen = strlen(mb);
-
-    if (mblen < 8) {
-        printf("  ! 清单是空的，发布端可能没上传 latest.txt\n");
-        free(mb);
-        if (b.raw) bundle_free(&b);
-        return 1;
-    }
-
-    /* ---------- [4] 引导器自更新 ---------- */
-    if (self_update(mb)) {
-        free(mb);
-        if (have) bundle_free(&b);
-        restart_self(argc, argv);
-    }
-
-    /* ---------- [5] 本体 ---------- */
-    char want[64];
-    nt_manifest_get(mb, "payload.version", want, sizeof want);
-    int need = force || !have;
-    if (have && want[0] && nt_cmp_version(b.pver, want) > 0) need = 1;
-
-    if (!need) {
-        printf("  本体 %s 已是最新，直接运行\n", have ? b.pver : "?");
-        free(mb);
-        int rc = have ? run_bundle(&b, argc, argv) : 1;
-        if (have) bundle_free(&b);
-        return rc;
-    }
-
-    char key[96];
-    char url[1024];
-    char sha[80];
-    snprintf(key, sizeof key, "bundle.%s.url", NT_ABI);
-    nt_manifest_get(mb, key, url, sizeof url);
-    snprintf(key, sizeof key, "bundle.%s.sha256", NT_ABI);
-    nt_manifest_get(mb, key, sha, sizeof sha);
-    if (!url[0]) {
-        snprintf(key, sizeof key, "payload.%s.url", NT_ABI);
-        nt_manifest_get(mb, key, url, sizeof url);
-        snprintf(key, sizeof key, "payload.%s.sha256", NT_ABI);
-        nt_manifest_get(mb, key, sha, sizeof sha);
-    }
-    if (!url[0]) {
-        printf("  ! 清单里没有本体地址\n");
-        int rc = have ? run_bundle(&b, argc, argv) : 1;
-        if (have) bundle_free(&b);
-        free(mb);
-        return rc;
-    }
-
-    nt_apply_mirror(url, sizeof url);
-    printf("\n  下载本体 %s...\n", want[0] ? want : "?");
-
-    char tmp[1500];
-    snprintf(tmp, sizeof tmp, "%s.tmp.%d", g_bundle, (int)getpid());
-    int drc = nt_download_verify_raw(url, tmp, sha[0] ? sha : NULL);
-    if (drc != NT_DL_OK || rename(tmp, g_bundle) != 0) {
-        unlink(tmp);
-        printf("  ! 下载失败（%d）\n", drc);
-        int rc = have ? run_bundle(&b, argc, argv) : 1;
-        if (have) bundle_free(&b);
-        free(mb);
-        return rc;
-    }
-    chmod(g_bundle, 0600);
-    if (have) bundle_free(&b);
-    free(mb);
-
-    if (bundle_parse(&b) != 0) {
-        if (bundle_from_raw(&b, want) == 0) {
-            printf("  本体是裸 ELF（没有包壳），直接启动\n");
-        } else {
-            printf("  ! 下载下来的包解析失败\n");
+        if (!strcmp(argv[i], "--")) {
+            for (int j = i + 1; j < argc && nfwd < 32; j++)
+                fwd[nfwd++] = argv[j];
+            break;
+        } else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-v")) {
+            printf("nativetool %s（启动器 %s，%s）\n", NT_VERSION,
+                   NT_LAUNCHER_VERSION, NT_ABI);
+            return 0;
+        } else if (!strcmp(argv[i], "--nodes") || !strcmp(argv[i], "-N")) {
+            setup_paths();
+            show_nodes_only();
+            return 0;
+        } else if (!strcmp(argv[i], "--node") && i + 1 < argc) {
+            g_want_node = atoi(argv[++i]) - 1;
+        } else if (!strcmp(argv[i], "--force")) {
+            g_force = 1;
+        } else if (!strcmp(argv[i], "--quiet")) {
+            g_quiet = 1;
+        } else if (!strcmp(argv[i], "--no-notice")) {
+            g_no_notice = 1;
+        } else if (!strcmp(argv[i], "--offline")) {
+            g_offline = 1;
+        } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            usage();
+            return 0;
+        } else if (argv[i][0] == '-') {
+            printf("  不认识的参数：%s\n", argv[i]);
+            usage();
             return 1;
         }
     }
-    printf("  已存成 %s（%zu 字节，就这一个文件）\n", g_bundle, b.rawlen);
 
-    if (only_update) {
-        printf("  更新完成：本体 %s，未启动\n", b.pver);
-        bundle_free(&b);
-        return 0;
+    setup_paths();
+    nt_net_set_prog("nativetool");
+    if (g_quiet)
+        ui_progress_enable(0);
+
+    ui_banner(NT_VERSION, NT_ABI, NT_LAUNCHER_VERSION);
+
+    if (mkdir_p(g_state) != 0)
+        die("建不了 .nativetool 目录");
+
+    if (g_offline) {
+        if (nt_check_elf(g_payload, 0) != 0)
+            die("本地没有本体，不能 --offline");
+        run_payload(fwd, nfwd);
     }
 
-    printf("\n  启动本体 %s\n", b.pver[0] ? b.pver : "?");
-    int rc = run_bundle(&b, argc, argv);
-    bundle_free(&b);
-    return rc;
+    int node = choose_node();
+
+    char *mf = fetch_manifest(node);
+    maybe_self_update(mf, node, argv);
+    show_notice(mf, node);
+    ensure_payload(mf, node);
+    free(mf);
+
+    run_payload(fwd, nfwd);
+    return 0;
 }

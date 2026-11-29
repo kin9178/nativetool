@@ -1,61 +1,41 @@
 @echo off
+setlocal enabledelayedexpansion
 chcp 65001 >nul
-setlocal
 
-set "ADB=adb"
-where adb >nul 2>nul
-if errorlevel 1 (
-  if exist "D:\Android\SDK\platform-tools\adb.exe" (
-    set "ADB=D:\Android\SDK\platform-tools\adb.exe"
-  ) else if exist "%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe" (
-    set "ADB=%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"
-  ) else (
-    echo 找不到 adb。
-    pause
-    exit /b 1
-  )
-)
+set "ADB=%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"
+if not exist "%ADB%" set "ADB=D:\Android\SDK\platform-tools\adb.exe"
+set "BIN=%~dp0build\arm64-v8a\nativetool"
+if not exist "%BIN%" set "BIN=%~dp0dist\nativetool-launcher-arm64-v8a"
 
-set "LAUNCHER=build\arm64-v8a\nativetool"
-if not exist "%LAUNCHER%" set "LAUNCHER=dist\nativetool"
-
-echo === 1. 推送引导器 ===
-"%ADB%" push "%LAUNCHER%" /data/local/tmp/nativetool || goto :fail
-"%ADB%" shell chmod 755 /data/local/tmp/nativetool || goto :fail
+echo [1/6] 推送启动器
+"%ADB%" push "%BIN%" /data/local/tmp/nativetool || goto :fail
+"%ADB%" shell chmod 755 /data/local/tmp/nativetool
 
 echo.
-echo === 2. 清空 .nativetool（模拟全新安装）===
-"%ADB%" shell rm -rf /data/local/tmp/.nativetool
-
-echo.
-echo === 3. 先看版本：应该显示「本体（未安装）」 ===
+echo [2/6] 版本
 "%ADB%" shell /data/local/tmp/nativetool --version
 
 echo.
-echo === 4. 只更新不启动（公告 → 测速 → 下载 → 存成单文件）===
-"%ADB%" shell /data/local/tmp/nativetool --update
+echo [3/6] 测速（只看节点）
+"%ADB%" shell /data/local/tmp/nativetool --nodes
 
 echo.
-echo === 5. 看看 .nativetool 里有什么 ===
-"%ADB%" shell ls -la /data/local/tmp/.nativetool
-
-echo.
-echo === 6. 单文件头部（应有 payload.version / payload.len）===
-"%ADB%" shell head -6 /data/local/tmp/.nativetool/state
-
-echo.
-echo === 7. 密文不是 ELF：前 4 字节不应是 7f 45 4c 46 ===
-"%ADB%" shell head -c 4 /data/local/tmp/.nativetool/state
-echo.
-
-echo.
-echo === 8. 正式启动（应直接进本体菜单）===
+echo [4/6] 正常启动（自动拉本体并运行）
 "%ADB%" shell -t /data/local/tmp/nativetool
 
+echo.
+echo [5/6] 磁盘上应该只有一个本体文件
+"%ADB%" shell ls -l /data/local/tmp/.nativetool
+
+echo.
+echo [6/6] 断网启动（--offline 直接跑本地本体）
+"%ADB%" shell -t /data/local/tmp/nativetool --offline
+
+echo.
+echo 全部完成
 pause
-exit /b 0
+goto :eof
 
 :fail
-echo 出错了。
+echo 失败：检查 USB 调试是否打开
 pause
-exit /b 1

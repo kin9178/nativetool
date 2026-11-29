@@ -6,3 +6,6 @@ third_party/*.tar.gz
 *.o
 *.a
 *.log
+
+# 10MB 外部本体，不进仓库
+payload/

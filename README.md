@@ -1,338 +1,135 @@
-# Android 原生 ELF（无 APK / 无 Java）
+# nativetool —— 安卓上的自更新 ELF
 
-一个普通 C 程序，用 NDK 交叉编译成 Android ABI 的可执行文件，由设备端 shell 直接运行。
-没有 gradle，没有 APK，没有 dex，没有 Java。内置 HTTPS 客户端，**能对着 GitHub Releases 自更新**。
-
-本机已验证编译（NDK r30 / clang 21）：
-
-| 产物 | 大小 | 说明 |
-| --- | --- | --- |
-| `build/arm64-v8a/nativetool` | 580904 B | 动态链接 bionic，内置 mbedTLS（更新用）—— **默认只编这一个** |
-| 其它 ABI | 523680 / 598416 B | 32 位真机 / 模拟器，需要时用 `ABIS=...` 显式指定 |
-| `WITH_UPDATE=0` 编出来的版本 | ~10 KB | 只保留 info / cat / ls / sleep |
-| `STATIC=1` 编出来的版本 | ~1.1 MB | 完全静态，无 interpreter、无 NEEDED |
-
-## 目录
+一个交叉编译出来的 Android 原生可执行文件（aarch64 ELF），**没有 APK、没有 Java、没有 Gradle、没有 Android Studio**。
+它自己会测速、自己会更新、自己会去云上把本体拉下来跑。
 
 ```
-android-elf/
-├── src/main.c            子命令：info / cat / ls / sleep / update
-├── src/updater.c         内置 HTTPS + 清单 + 校验 + 原子替换
-├── src/version.h         版本号与 ABI（发布前改这里）
-├── build.sh              交叉编译（自动找 NDK，按 ABI 缓存 mbedTLS）
-├── run.sh                adb push + chmod + 执行
-├── update.sh             设备端纯 shell 更新（有 curl/wget 时用，不需要重编）
-├── tools/fetch-mbedtls.sh    拉 mbedTLS 源码
-├── tools/make-release.sh     打 Release 包 + 生成清单
-└── third_party/mbedtls/      已下载好的 mbedTLS 3.6.2
+下载 → 校验 → 覆盖 → 运行，全部在这一个 578 KB 的 ELF 里完成
 ```
-
-## 构建
-
-```bash
-./build.sh                             # 只编 arm64-v8a，带更新功能
-WITH_UPDATE=0 ./build.sh               # 10KB 精简版
-ABIS="armeabi-v7a x86_64" ./build.sh   # 需要其它 ABI 时显式列出
-STATIC=1 ./build.sh               # 静态链接
-```
-
-核心仍是一条 clang 命令，mbedTLS 只是多编几十个 `.c`（首次约 1 分钟，之后按 ABI 缓存）：
-
-```bash
-$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang \
-  --target=aarch64-linux-android21 -O2 -fPIE -pie \
-  -Ithird_party/mbedtls/include \
-  -o nativetool src/main.c src/updater.c build/obj/arm64-v8a/libmbedtls.a -lm
-```
-
-## 运行
-
-```bash
-adb push build/arm64-v8a/nativetool /data/local/tmp/
-adb shell chmod 755 /data/local/tmp/nativetool
-adb shell -t /data/local/tmp/nativetool      # 不带参数，什么都不用选
-```
-
-**0 个参数，全自动**，启动顺序固定为：
-
-```
-┌─ 公告（本地缓存，秒出）
-│
-│  测速选节点
-│  ──────────────────────────
-│   1  直连 GitHub   1234 ms
-│   2  gh-proxy        45 ms   ← 用这个
-│   3  ghfast         212 ms
-│   4  ghproxy.net   3180 ms
-│   5  gitmirror      不通
-│   6  ghproxy.cc     不通
-│
-│  引导器有新版本 2.0.1，正在更新...
-│  引导器已更新，直接重启进新版本
-│
-│  下载本体 3.0.0...
-│  本体已存进 /data/local/tmp/.nativetool/state（11504 字节，就一个文件）
-│
-└─ 本体菜单
-```
-
-四个动作全自动，**没有任何需要按键的地方**：
-
-1. **公告先显示** —— 打的是上次缓存的公告，不等网络，联网后再拉一次，有变化才重打
-2. **自动测速选节点** —— 6 个节点并发握手测速，3 秒封顶，直接选最快的写进配置
-3. **引导器自更新后立刻跑新版本** —— 下载校验完 `execv` 自己，不等下一次启动
-4. **本体收成一个文件** —— 本体和版本号一起写进 `.nativetool/state`，不是一堆散文件
-
-不想要测速（比如本来就知道哪个快）：`nativetool --no-node-test`
-
-必须放 `/data/local/tmp`：SELinux 上下文 `shell_data_file`，`shell` 用户可执行；`/sdcard` 是 noexec。
-
-**不想记命令**：双击 `一键运行.bat`（和 `nativetool` 放同一个文件夹），它自己找 adb、推送、启动。
 
 ---
 
-# 远程更新：用 GitHub 当服务器
+## 一、它做什么
 
-**可以，而且不用自己维护任何服务。** GitHub Releases 就是免费的静态文件托管：
+启动一次，按顺序做五件事：
 
-```
-https://github.com/<owner>/<repo>/releases/latest/download/<asset>
-```
-
-这条链接有三个好处：
-
-1. **不走 API**，所以没有 60 次/小时的限流；`latest/download` 是一个 302 跳转，直接给你文件。
-2. **URL 永久不变**，你发多少版，设备拿到的都是最新那版，不需要改客户端。
-3. **公开仓库不需要认证**，设备端不用带任何 token。
-
-单文件上限 2 GB，我们的产物几百 KB，完全不是问题。
-
-## 清单（manifest）
-
-版本信息和下载地址放在一个纯文本里，随 Release 一起上传，文件名固定为 `latest.txt`：
-
-```
-version=1.1.1
-arm64-v8a.url=https://github.com/you/repo/releases/latest/download/nativetool-arm64-v8a
-arm64-v8a.sha256=3f9c...（64 位十六进制）
-```
-
-用纯文本而不是 JSON，是因为 ELF 里解析 JSON 要额外依赖，`key=value` 用 `strstr` 就够，shell 里 `sed` 也能读。
-
-## 发布一次新版本
-
-```bash
-# 1. 改 src/version.h 里的 NT_VERSION，例如 1.1.1
-# 2. 打包（自动编译 + 算 sha256 + 生成清单）
-GH_REPO=you/repo ./tools/make-release.sh
-# 3. 上传（有 gh CLI 的话）
-gh release create v1.1.1 dist/* --title 1.1.1 --notes "修了什么"
-```
-
-没有 `gh` 就在网页上 `releases/new`，把 `dist/` 下 4 个文件拖上去。注意 `latest.txt` 名字别改。
-
-## 运行形态：磁盘上只有一个文件
-
-```
-/data/local/tmp/nativetool              引导器（唯一需要手动推的文件）
-/data/local/tmp/.nativetool/bundle      就是这个包：本体 + 版本 + 校验 + 公告 + 节点
-```
-
-没有 `conf`、没有 `notice.txt`、没有 `payload.version` —— 全都在 `bundle` 一个文件里：
-
-```
-NTB1
-payload.version=4.0.0
-launcher.version=3.0.0
-payload.len=11504
-payload.sha256=3998d3fc...        ← 解密后明文的 sha256
-notice.len=229
-mirror=https://gh-proxy.com/
-
-<11472 字节本体（明文）><244 字节公告>
-```
-
-引导器启动时读这个包：先打公告、比版本、决定要不要下载新的包；
-要更新就整包下载（包本身有个 sha256 由清单提供），校验完 `rename` 覆盖，
-核对包里的本体 sha256，最后 memfd 执行。
-
-节点选择也写在这个包的头部，所以不会多出第二个文件。
-
-## 设备上更新
-
-清单地址**默认编在程序里**（`build.sh` 的 `MANIFEST_URL`），设备上直接：
-
-```bash
-/data/local/tmp/nativetool update     # 或者进菜单按 2
-```
-
-想临时换源用环境变量，想永久换源进菜单按 4：
-
-```bash
-# 临时：把清单指到别处
-NATIVETOOL_MANIFEST=https://某镜像/https://github.com/you/repo/releases/latest/download/latest.txt \
-  /data/local/tmp/nativetool update
-
-# 设备端纯 shell（Termux / 有 curl 的环境，不依赖内置 TLS）
-NATIVETOOL_MANIFEST=https://... sh update.sh
-```
-
-`update --check` 只比对版本不下载，适合放进定时任务。
-
-## 下载进度
-
-下载本体/引导器时终端里画一行：百分比、已传/总量、平均速度、剩余秒数。
-
-```
-  62%     7.3/11.8 MB   1.84 MB/s  剩余  2s
-```
-
-- 只有在 **stdout 是终端** 时才画；重定向或管道里自动闭嘴上，不会污染日志
-- 没有 `Content-Length`（chunked）时只显示已传字节数和速度
-- 关掉：`nt_progress_enable(0)`，或程序外接管道即可
-
-## 更新策略（6.0 起）
-
-**没有强制更新**：清单里不再有 `min.version`，程序不会因为版本旧就把你拦下来。
-
-- 有新版 → 下载 → 校验 → 覆盖 → 启动
-- 没新版 → 直接用本地包启动
-- 网络不通 → 直接退出并提示换节点（不会拿旧包凑合）
-- 想主动重下 → `--force`
-
-## 公告系统
-
-仓库根目录放一个 `notice.txt`，`tools/make-release.sh` 会把它一起放进 `dist/`，
-CI 发版时随 Release 上传。设备上：
-
-- **引导器启动时**从更新源取 `notice.txt` 打印一次（清单文件同目录），
-  取不到就用上次的缓存 `.nativetool/notice.txt`；缓存也没有就跳过
-- **本体菜单按 5** 随时再看一次
-- 不想看：`NT_NO_NOTICE=1 nativetool`
-
-改公告不需要重新编译，改 `notice.txt` → 提交 → 等 CI → 下次启动就是新内容。
-公告纯文本，不支持颜色和格式，太长会被截断显示。
-
-## 节点选择（带测速）
-
-直连 `github.com` 在国内经常不通。引导器内置一张节点表，**正常启动时会自动测速并选最快的**；
-想手动挑或者看实时延迟：
-
-```bash
-nativetool --nodes
-```
-
-```
-  下载节点（当前：直连 GitHub）
-  ──────────────────────────────
-   1  直连 GitHub   ?ms
-   2  gh-proxy      ?ms
-   3  ghfast        ?ms
-   4  ghproxy.net   ?ms
-   5  gitmirror     ?ms
-   6  ghproxy.cc    ?ms
-
-   t  测速     0 或回车  返回
-  选择:
-```
-
-- `?ms` 表示没测过；按 `t` 逐个做 **TCP 连接 + TLS 握手**测速，测过就变成 `45 ms` 这样的实数，不通显示「不通」
-- 输入编号即切换，节点记在包的 `mirror=` 字段里，下次启动生效
-- 选 `1` 就是直连（把 mirror 清空）
-- 测的是到节点握手的耗时，不等于下载速度，但足够区分「能通／不通／慢」
-- 节点表编在程序里（`src/updater.c` 的 `g_nodes[]`），加节点改这张表重编即可
-
-拿到前缀后，拼 URL 的方式就是简单相加：
-
-```
-https://gh-proxy.com/https://github.com/owner/repo/releases/latest/download/latest.txt
-```
-
-本机实测（2026-11，不开代理）：
-
-| 前缀 | 清单 | 二进制 |
+| 步骤 | 做什么 | 失败会怎样 |
 | --- | --- | --- |
-| `https://gh-proxy.com/` | 200，1.4s | 200，582120 B，sha256 与清单一致 |
-| `https://ghfast.top/` | 200，1.6s | 200，sha256 一致 |
-| `https://ghproxy.net/` | 200，但 14s（慢） | 未测 |
-| `hub.gitmirror.com` / `ghproxy.cc` / `gh.llkk.cc` / `ghp.ci` | 连不上 | — |
+| ① 测速 | 并发探测 4 个节点，显示每个的延迟 | 全不通就报错退出 |
+| ② 选节点 | 终端里按 1-4 选，回车用最快的 | 非终端环境自动用最快的 |
+| ③ 取清单 | 拉 `latest.txt`，看线上版本 | 报「取不到清单」并退出 |
+| ④ 自更新 | 清单里的启动器版本比自己的新，就换掉自己再**立即重载** | 失败就打警告，先用当前版本跑 |
+| ⑤ 取本体 | 本地 `.nativetool/payload` 的 sha256 与清单一致就直接跑，不一致就下载覆盖 | 下载失败就报错退出 |
 
-**安全代价必须说清楚**：走镜像时清单和二进制**都**从镜像来，镜像可以把两者一起改掉。
-这时 sha256 只防传输损坏，不防镜像作恶 —— 等于自己验证自己。
-信任实际落在镜像运营者身上，TLS 只能证明「你连的确实是 gh-proxy.com」。
-要真正防住，得让清单留在可信源、只让二进制走镜像，这个程序目前没做双源。
+本体之前会先打印**免责声明**（从 `notice.url` 拉一份小文本，拉不到就不显示）。
 
-## 更新过程做了什么
+## 二、磁盘上有什么
+
+只有一个文件：
 
 ```
-GET latest.txt  ──►  解析 version / <abi>.url / <abi>.sha256
-                     │
-        版本比当前新？ ─否─► 退出（不降级，--force 可强制）
-                     │是
-                     ▼
-        GET <abi>.url  ──► 写到 <自身路径>.new.<pid>
-                     │
-        SHA-256 对得上？ ─否─► 删除临时文件，报错退出
-                     │是
-        前 20 字节是 ELF？e_machine 对得上 ABI？ ─否─► 删除
-                     │是
-        chmod 0755 ──► rename(tmp, 自身路径) ──► 完成
+/data/local/tmp/
+├── nativetool              ← 你装的启动器（唯一需要手动放的东西）
+└── .nativetool/
+    └── payload             ← 本体，10 MB，每次核对 sha256 决定要不要换
 ```
 
-几个工程上的点：
+没有配置文件、没有版本号文件、没有缓存目录。节点选择是一次性的，不落盘。
 
-- **为什么不是直接覆盖自己**：Linux 允许对正在运行的可执行文件 `rename()` 覆盖，但不允许 `open(O_WRONLY)` 写它（`ETXTBSY`）。
-  所以先写同目录的临时文件，`fsync`，再 `rename()` 原子替换。当前进程继续用旧 inode，下次启动就是新版。
-- **为什么要校验 ELF 头**：`releases/latest/download` 在发版过程中可能短暂返回一个旧文件或错误页；
-  SHA-256 对不上就放弃，不会把自己写坏。`e_machine` 再兜一层 —— 防止把 arm64 包装到 armv7 设备上。
-- **TLS 证书从哪来**：不内置根证书。运行时读 `/apex/com.android.conscrypt/cacerts`（Android 14+）
-  或 `/system/etc/security/cacerts`（旧版），交给 mbedTLS。系统更新根证书时跟着生效。
-- **为什么不用 `raw.githubusercontent.com` 放二进制**：它有约 5 分钟的 CDN 缓存，刚发的版本可能取到旧的；
-  而且文件只适合走 Git，不适合当下载分发。仓库里只放清单或源码，二进制走 Release。
+## 三、装到手机上
 
-## 三条路线对比
+```bash
+adb push build/arm64-v8a/nativetool /data/local/tmp/nativetool
+adb shell chmod 755 /data/local/tmp/nativetool
+adb shell -t /data/local/tmp/nativetool
+```
 
-| | 内置 TLS（A/B） | 设备脚本（C） | PC 端 adb push |
-| --- | --- | --- | --- |
-| 依赖 | 无，纯 ELF | 设备要有 curl/wget | 要有电脑 + 数据线 |
-| 体积 | +560 KB | 0 | 0 |
-| 适用 | 设备在远处、无人值守 | Termux / Magisk | 设备在手边 |
-| 首次部署 | 仍需手动推一次 | 同左 | 同左 |
+Windows 上双击 `一键运行.bat` 也行，它会自己找 adb、自己推、自己进终端。
 
-第一版永远要手动推一次（那时还没有更新器），这点没有捷径。
+## 四、命令行
 
-## 国内网络与私有仓库
+```
+nativetool                 正常启动（测速 → 更新 → 运行）
+nativetool --nodes         只测速，不下载
+nativetool --node 3        直接指定第 3 个节点
+nativetool --force         不管本地，重新下载本体
+nativetool --offline       不联网，直接跑本地本体
+nativetool --no-notice     不显示免责声明
+nativetool --quiet         不画进度条
+nativetool --version       版本号
+nativetool -- 参数...      把后面的参数传给本体
+```
 
-- **换镜像怎么配**：进菜单按 4，或者 `--nodes` 选，没有配置文件可改。
-  代价也已在那里写明：镜像能改你的包，清单和二进制同源时校验等于自己验证自己。
-- **私有仓库不行**。Release 资源对私有仓库要走 `api.github.com` 带 token，那种链接不能直接放客户端。
-  非要私有就用带签名 URL 的对象存储，或者干脆把 token 编进去——但那等于把 token 发给每个拿到二进制的人，不建议。
-- **想防"仓库被黑"**：SHA-256 只能防传输损坏，防不了源头被改。要防这个得对二进制做签名
-  （Ed25519 公钥编进 ELF，私钥留在本地签名），这是另一套工程，需要的话可以加。
+## 五、怎么编
 
-# 运行限制（无 APK 场景）
+需要 Android NDK（r21+，这里用的是 NDK r30），不需要别的：
 
-1. **noexec 分区** — `/sdcard`、`/mnt/*` 不能执行。用 `/data/local/tmp`、Termux 的 `$PREFIX` 或 root 的 `/data/adb`。
-2. **W^X（Android 10+，targetSdk ≥ 29）** — 普通应用私有目录里的文件不能 `execve`，返回 `EACCES`。
-   所以"装个壳 app 拉起自己的 ELF"在新系统上不可行；只能靠 adb shell、Termux 或 root。
-3. **必须 PIE** — Android 5.0 起 linker 拒绝非 PIE 可执行文件。
-4. **ABI** — 32 位 ELF 在只保留 64 位 linker 的设备上直接 `cannot execute`。
+```bash
+./build.sh                       # 默认 arm64-v8a
+STATIC=1 ./build.sh              # 静态链接，不依赖设备 libc.so
+MANIFEST_URL=https://... ./build.sh   # 换更新源
+```
 
-ELF 没有签名概念，不安装、不注册，也就不受包管理器管理；删掉就是删掉，不会自己重启（除非你自己做了常驻）。
+mbedTLS 在 `third_party/mbedtls`（3.6.2），按 ABI 缓存编译结果在 `build/obj/<abi>/`。
+没有 `third_party/mbedtls` 时先跑 `tools/fetch-mbedtls.sh`。
 
-# 常见报错
+## 六、怎么发版
 
-| 现象 | 原因 | 解决 |
+```bash
+GH_REPO=kin9178/nativetool TAG=v7.0.0 ./tools/make-release.sh
+```
+
+`dist/` 里会有四个文件，推到 GitHub Release：
+
+| 文件 | 作用 |
+| --- | --- |
+| `nativetool-launcher-arm64-v8a` | 启动器（578 KB） |
+| `paradise-loader` | 本体（10 MB，外部二进制，脚本只校验不修改） |
+| `notice.txt` | 免责声明 |
+| `latest.txt` | 清单，设备拉的就是它 |
+
+清单长这样：
+
+```ini
+version=7.0.0
+url.arm64-v8a=https://github.com/kin9178/nativetool/releases/latest/download/paradise-loader
+sha256.arm64-v8a=d8ec3437...
+launcher.version=4.0.0
+launcher.url.arm64-v8a=https://github.com/kin9178/nativetool/releases/latest/download/nativetool-launcher-arm64-v8a
+launcher.sha256.arm64-v8a=47a413f2...
+notice.url=https://github.com/kin9178/nativetool/releases/latest/download/notice.txt
+```
+
+**改免责声明不需要重下 10 MB**：它单独一个 `notice.txt` 附件，`latest.txt` 里换个链接就生效。
+
+## 七、代码结构
+
+| 文件 | 职责 | 大致行数 |
 | --- | --- | --- |
-| `Permission denied` | 没 chmod / 在 noexec 分区 | `chmod 755`，换 `/data/local/tmp` |
-| `cannot execute: 32-bit ELF` | ABI 不匹配 | 用 `arm64-v8a` |
-| `only position independent executables (PIE) are supported` | 非 PIE | 加 `-fPIE -pie` |
-| `CANNOT LINK EXECUTABLE: library "libc.so" not found` | 动态版 + 异常环境 | `STATIC=1` 编静态版 |
-| `update: 拉取清单失败` + `HTTP 404` | Release 还没发布，或文件名不对 | 确认 `latest.txt` 是 release asset，且不是 draft/pre-release |
-| `SHA-256 校验失败` | 文件被截断 / 清单过期 | 重跑 `make-release.sh` 再发版 |
-| `没读到系统 CA 证书` | 设备没有标准 CA 目录 | 用 `update.sh` + curl，或改用静态根证书 |
+| `src/launcher.c` | 主流程：测速 → 清单 → 自更新 → 免责声明 → 本体 → exec | 430 |
+| `src/net.c` | 传输层：TLS 连接、HTTP GET、重定向、chunked、下载到文件/内存 | 700 |
+| `src/manifest.c` | 节点表、并发测速、清单 key=value 解析、URL 加前缀 | 190 |
+| `src/ui.c` | 颜色、中文宽度、横线、框、节点表、单行进度条 | 260 |
+| `src/util.c` | 版本比较、SHA-256、ELF 检查、原子写、memfd 执行 | 280 |
 
-# 扩展
+原则：`net.c` 不管界面，`ui.c` 不管网络，`launcher.c` 只做流程编排。
 
-改 `src/main.c` 加子命令即可。要 `-llog` 打 logcat、要开 socket、要读 `/proc`，都是普通 Linux 编程。
-需要第三方库时，用 NDK 给对应 ABI 编一份 `.a`/`.so`，静态版直接静态链接进去。
+## 八、几个绕不开的限制
+
+1. **必须能连上 GitHub**：程序自己带着 TLS 栈，直连 `github.com:443`，手机要么能直连，要么走节点前缀。
+2. **PIE**：Android 5.0+ 只允许 PIE 可执行文件，构建脚本已默认 `-fPIE -pie`。
+3. **目录必须可执行**：`/sdcard` 是 noexec，装到 `/data/local/tmp` 或 Termux 私有目录。
+4. **Android 10+ 的 W^X**：应用私有目录的 execve 会被拒绝，这时启动器会自动改成 memfd 内存执行。
+5. **只编了 arm64-v8a**：其它架构要自己加 `ABIS`。
+6. 节点是第三方代理，可用性不由本项目保证；`sha256` 与下载同源时，等于自己验证自己。
+
+## 九、故障对照
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `所有节点都不通` | 手机没网 / 没过 VPN | 开网络或 VPN，`--nodes` 再看 |
+| 某个节点显示 `TLS -0x...` | 这个镜像的证书或链路有问题 | 换节点 |
+| `取不到清单` | 节点失效 / 仓库没发版 | 换节点，或去 Release 看 `latest.txt` 在不在 |
+| `本体下载失败` | 网络断了，或清单 sha256 与实际不符 | 重试；发版后核对 sha |
+| `起不来：Permission denied` | 目录不允许执行 | 换到 `/data/local/tmp`；启动器已会自动试 memfd |
+| `起不来：Exec format error` | 下到的不是 aarch64 ELF | 检查本体文件是不是被换成了别的架构 |
