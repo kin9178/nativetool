@@ -178,6 +178,18 @@ NATIVETOOL_MANIFEST=https://... sh update.sh
 
 `update --check` 只比对版本不下载，适合放进定时任务。
 
+## 下载进度
+
+下载本体/引导器时终端里画一行：百分比、已传/总量、平均速度、剩余秒数。
+
+```
+  62%     7.3/11.8 MB   1.84 MB/s  剩余  2s
+```
+
+- 只有在 **stdout 是终端** 时才画；重定向或管道里自动闭嘴上，不会污染日志
+- 没有 `Content-Length`（chunked）时只显示已传字节数和速度
+- 关掉：`nt_progress_enable(0)`，或程序外接管道即可
+
 ## 强制更新
 
 仓库根目录 `policy.txt` 里的 `key=value` 会被并进 `latest.txt` 末尾，云端由此下发策略，

@@ -27,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.4.0"
+#define NT_LAUNCHER_VERSION "1.5.0"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";

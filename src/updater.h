@@ -26,6 +26,9 @@ int cmd_source(void);
 /* 让报错信息带上程序名 */
 void updater_set_prog(const char *name);
 
+/* 下载进度：0 关掉（默认开，非终端自动不画） */
+void nt_progress_enable(int on);
+
 /* ---- 给引导器（launcher.c）用的底层接口 ---- */
 
 /* 版本号比较：a>b 返回 1，相等 0，a<b 返回 -1 */

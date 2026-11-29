@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -388,6 +389,90 @@ static int read_chunked(conn_t *c, sink_fn sink, void *ctx)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* 下载进度（终端里画一行，管道/重定向时自动闭嘴）                        */
+/* ------------------------------------------------------------------ */
+
+static int g_progress = 1;   /* nt_progress_enable(0) 关掉 */
+static int g_dl_want;        /* 上层这次传输要不要看进度 */
+static int g_dl_draw;        /* 真的在画吗（tty 才画） */
+static size_t g_dl_got, g_dl_total;
+static double g_dl_t0, g_dl_last;
+
+static double now_sec(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+void nt_progress_enable(int on)
+{
+    g_progress = on;
+}
+
+static void dl_begin(size_t total)
+{
+    g_dl_got = 0;
+    g_dl_total = total;
+    g_dl_t0 = g_dl_last = now_sec();
+    g_dl_draw = g_progress && isatty(STDOUT_FILENO);
+}
+
+static void dl_show(void)
+{
+    double t = now_sec();
+    double el = t - g_dl_t0;
+    double mb = (double)g_dl_got / 1048576.0;
+    double sp = el > 0.05 ? mb / el : 0.0;
+
+    if (g_dl_total > 0) {
+        int pct = (int)(g_dl_got * 100 / g_dl_total);
+        double left = (double)(g_dl_total - g_dl_got) / 1048576.0;
+        int eta = sp > 0.005 ? (int)(left / sp + 0.5) : -1;
+
+        if (pct > 100)
+            pct = 100;
+        if (eta >= 0)
+            printf("\r  %3d%%  %6.1f/%6.1f MB  %5.2f MB/s  剩余 %2ds ",
+                   pct, mb, (double)g_dl_total / 1048576.0, sp, eta);
+        else
+            printf("\r  %3d%%  %6.1f/%6.1f MB  %5.2f MB/s          ",
+                   pct, mb, (double)g_dl_total / 1048576.0, sp);
+    } else {
+        printf("\r  %7.1f MB  %5.2f MB/s          ", mb, sp);
+    }
+    fflush(stdout);
+}
+
+static void dl_tick(size_t got)
+{
+    if (!g_dl_draw)
+        return;
+
+    g_dl_got += got;
+
+    double t = now_sec();
+    int done = g_dl_total > 0 && g_dl_got >= g_dl_total;
+
+    if (!done && t - g_dl_last < 0.2)
+        return;
+    g_dl_last = t;
+    dl_show();
+}
+
+static void dl_end(void)
+{
+    if (!g_dl_draw)
+        return;
+
+    dl_show();
+    printf("\n");
+    fflush(stdout);
+    g_dl_draw = 0;
+}
+
 static int http_fetch(const char *url, sink_fn sink, void *ctx, int depth)
 {
     if (depth > MAX_REDIRECT) {
@@ -466,6 +551,9 @@ static int http_fetch(const char *url, sink_fn sink, void *ctx, int depth)
         return -1;
     }
 
+    if (g_dl_want)
+        dl_begin(chunked || clen <= 0 ? 0 : (size_t)clen);
+
     int rc = 0;
     if (chunked) {
         rc = read_chunked(&c, sink, ctx);
@@ -483,6 +571,8 @@ static int http_fetch(const char *url, sink_fn sink, void *ctx, int depth)
                 rc = -1;
                 break;
             }
+            if (g_dl_want)
+                dl_tick((size_t)got);
             left -= got;
         }
     } else {
@@ -493,6 +583,8 @@ static int http_fetch(const char *url, sink_fn sink, void *ctx, int depth)
                 rc = -1;
                 break;
             }
+            if (g_dl_want)
+                dl_tick((size_t)got);
         }
     }
 
@@ -678,7 +770,10 @@ static int download_verify_ex(const char *url, const char *dest, const char *exp
     mbedtls_sha256_init(&f.sha);
     mbedtls_sha256_starts(&f.sha, 0);
 
+    g_dl_want = 1;
     int rc = http_fetch(url, file_sink, &f, 0);
+    g_dl_want = 0;
+    dl_end();
 
     unsigned char digest[32];
     char hex[65];
@@ -731,7 +826,10 @@ int nt_download_to_mem(const char *url, const char *expect_sha,
     mbedtls_sha256_init(&b.sha);
     mbedtls_sha256_starts(&b.sha, 0);
 
+    g_dl_want = 1;
     int rc = http_fetch(url, blob_sink, &b, 0);
+    g_dl_want = 0;
+    dl_end();
 
     unsigned char digest[32];
     char hex[65];
