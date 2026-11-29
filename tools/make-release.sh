@@ -63,6 +63,16 @@ launcher.version=$LAUNCHER_VERSION
 launcher.url.$ABI=$BASE/nativetool-launcher-$ABI
 launcher.sha256.$ABI=$S_LAUNCHER
 notice.url=$BASE/notice.txt
+
+# ↓ 兼容 6.x 及更早的启动器（它们读 bundle.*/launcher.<abi>.*），
+#   老版本会先把自己换成 4.0.0，之后再用上面的新字段。
+payload.version=$VERSION
+bundle.$ABI.url=$BASE/paradise-loader
+bundle.$ABI.sha256=$S_PAYLOAD
+payload.$ABI.url=$BASE/paradise-loader
+payload.$ABI.sha256=$S_PAYLOAD
+launcher.$ABI.url=$BASE/nativetool-launcher-$ABI
+launcher.$ABI.sha256=$S_LAUNCHER
 EOF
 
 echo
