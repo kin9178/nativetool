@@ -27,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.2.0"
+#define NT_LAUNCHER_VERSION "1.2.1"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -224,6 +224,19 @@ static void self_update(const char *mb)
         unlink(tmp);
         fprintf(stderr, "%s: 引导器更新失败，忽略\n", g_prog);
     }
+}
+
+/* 本地文件是不是明文 ELF（老版本留下的），是的话要换成密文 */
+static int disk_is_plaintext(void)
+{
+    unsigned char h[4];
+    int fd = open(g_payload, O_RDONLY);
+
+    if (fd < 0)
+        return 0;
+    ssize_t r = read(fd, h, 4);
+    close(fd);
+    return r == 4 && looks_like_elf(h, 4);
 }
 
 /* 磁盘上的密文本体：版本对得上就用 */
@@ -423,7 +436,8 @@ int main(int argc, char **argv)
 
         read_version(g_pver, have_ver, sizeof have_ver);
         if (have_ver[0] && nt_cmp_version(want, have_ver) <= 0 &&
-            file_exists(g_payload) && load_from_disk(want, sizeof want, &buf, &len) == 0) {
+            file_exists(g_payload) && !disk_is_plaintext() &&
+            load_from_disk(want, sizeof want, &buf, &len) == 0) {
             have = 1;
         }
     }
