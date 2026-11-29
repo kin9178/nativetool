@@ -56,10 +56,9 @@ const char *nt_manifest_url(void);
 void nt_apply_mirror(char *url, size_t n);
 
 /* 交互式节点选择（直连 / 各镜像 + 测速），返回 0 表示正常 */
-int nt_cmd_nodes(void);
 
 /* 并发测速所有节点，自动选最快的写进配置；0 = 选到了 */
-int nt_autoselect_node(void);
+int nt_pick_node(int probe);
 
 /* 下载到内存并校验 sha256 + ELF 头（云模式用） */
 int nt_download_to_mem(const char *url, const char *expect_sha,

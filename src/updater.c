@@ -17,6 +17,7 @@
 #define _GNU_SOURCE
 
 #include "updater.h"
+#include "ui.h"
 #include "version.h"
 
 #define PAYLOAD_MAX (64u << 20)
@@ -429,7 +430,7 @@ static void dl_begin(size_t total)
 
 static void dl_show(void)
 {
-    double t = now_sec();
+    double t  = now_sec();
     double el = t - g_dl_t0;
     double mb = (double)g_dl_got / 1048576.0;
     double sp = el > 0.05 ? mb / el : 0.0;
@@ -438,22 +439,24 @@ static void dl_show(void)
         int pct = (int)(g_dl_got * 100 / g_dl_total);
         double left = (double)(g_dl_total - g_dl_got) / 1048576.0;
         int eta = sp > 0.005 ? (int)(left / sp + 0.5) : -1;
+        double total_mb = (double)g_dl_total / 1048576.0;
 
         if (pct > 100)
             pct = 100;
 
-        char bar[25];
-        int fill = pct * 20 / 100;
-        for (int i = 0; i < 20; i++)
+        char bar[40];
+        int cells = 26, fill = pct * cells / 100;
+
+        for (int i = 0; i < cells; i++)
             bar[i] = i < fill ? '#' : '-';
-        bar[20] = '\0';
+        bar[cells] = '\0';
 
         if (eta >= 0)
-            printf("\r  [%s] %3d%%  %6.1f/%6.1f MB  %5.2f MB/s  剩 %2ds ",
-                   bar, pct, mb, (double)g_dl_total / 1048576.0, sp, eta);
+            printf("\r  [%s]%3d%%  %5.1f / %5.1f MB  %5.2f MB/s  剩 %2ds ",
+                   bar, pct, mb, total_mb, sp, eta);
         else
-            printf("\r  [%s] %3d%%  %6.1f/%6.1f MB  %5.2f MB/s           ",
-                   bar, pct, mb, (double)g_dl_total / 1048576.0, sp);
+            printf("\r  [%s]%3d%%  %5.1f / %5.1f MB  %5.2f MB/s      ",
+                   bar, pct, mb, total_mb, sp);
     } else {
         printf("\r  %7.1f MB  %5.2f MB/s          ", mb, sp);
     }
@@ -1160,7 +1163,7 @@ int cmd_source(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* 节点选择：直连 GitHub 或各镜像站，带握手测速                          */
+/* 节点选择：直连 GitHub 或各镜像站，带握手测速 */
 
 typedef struct { const char *name; const char *prefix; } node_t;
 
@@ -1171,8 +1174,10 @@ static const node_t g_nodes[] = {
     { "ghproxy.net", "https://ghproxy.net/"     },
 };
 #define NT_NODES ((int)(sizeof g_nodes / sizeof g_nodes[0]))
+#define NODE_LABEL_W 16
 
 static int g_node_ms[NT_NODES];
+static int g_node = 0;                     /* 本次运行选中的节点 */
 
 static const char *node_probe_url(int i)
 {
@@ -1208,63 +1213,7 @@ static int node_current(void)
     return -1;
 }
 
-int nt_cmd_nodes(void)
-{
-    char line[80];
-
-    for (;;) {
-        int cur = node_current();
-
-        printf("\n  下载节点（当前：%s）\n",
-               cur >= 0 ? g_nodes[cur].name : "自定义或未知");
-        printf("  ──────────────────────────────\n");
-        for (int i = 0; i < NT_NODES; i++) {
-            char ms[24];
-            if (g_node_ms[i] > 0)
-                snprintf(ms, sizeof ms, "%d ms", g_node_ms[i]);
-            else
-                snprintf(ms, sizeof ms, "?ms");
-            printf("   %d  %-12s %s\n", i + 1, g_nodes[i].name, ms);
-        }
-        printf("\n   t  测速     0 或回车  返回\n  选择: ");
-        fflush(stdout);
-
-        if (!fgets(line, sizeof line, stdin))
-            return 0;
-
-        char c = line[0];
-
-        if (c == '0' || c == 'q' || c == '\n')
-            return 0;
-
-        if (c == 't' || c == 'T') {
-            for (int i = 0; i < NT_NODES; i++) {
-                printf("   测 %-12s ", g_nodes[i].name);
-                fflush(stdout);
-                g_node_ms[i] = probe_node(i);
-                if (g_node_ms[i] > 0)
-                    printf("%d ms\n", g_node_ms[i]);
-                else
-                    printf("不通\n");
-            }
-            continue;
-        }
-
-        if (c >= '1' && c <= '9' && c - '1' < NT_NODES) {
-            int idx = c - '1';
-            if (conf_write(g_nodes[idx].prefix, "") != 0)
-                return 1;
-            printf("   已切到「%s」，下次启动生效\n", g_nodes[idx].name);
-            return 0;
-        }
-
-        printf("   只能输入 1-%d、t 或 0。\n", NT_NODES);
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* 自动测速：并发探测所有节点，挑最快的写进配置                          */
-
+/* 并发测速四个节点，最多等 4 秒 */
 typedef struct { int idx; int ms; } nprobe_t;
 
 static nprobe_t g_np[NT_NODES];
@@ -1277,16 +1226,14 @@ static void *nprobe_thread(void *arg)
     return NULL;
 }
 
-int nt_autoselect_node(void)
+static void nodes_probe_all(void)
 {
     pthread_t th[NT_NODES];
     int created[NT_NODES];
 
-    printf("\n  测速选节点\n  ──────────────────────────\n");
-
     for (int i = 0; i < NT_NODES; i++) {
         g_np[i].idx = i;
-        g_np[i].ms  = -2;                 /* -2 = 还在测，-1 = 不通 */
+        g_np[i].ms  = -2;                 /* -2 还在测，-1 不通 */
         created[i]  = (pthread_create(&th[i], NULL, nprobe_thread, &g_np[i]) == 0);
         if (created[i])
             pthread_detach(th[i]);
@@ -1294,8 +1241,7 @@ int nt_autoselect_node(void)
             g_np[i].ms = -1;
     }
 
-    /* 最多等 3 秒 */
-    for (int t = 0; t < 30; t++) {
+    for (int t = 0; t < 40; t++) {
         int left = 0;
 
         for (int i = 0; i < NT_NODES; i++)
@@ -1306,32 +1252,71 @@ int nt_autoselect_node(void)
         usleep(100000);
     }
 
-    int best = -1;
+    for (int i = 0; i < NT_NODES; i++)
+        g_node_ms[i] = (g_np[i].ms == -2) ? -1 : g_np[i].ms;
+}
 
+static void nodes_print(void)
+{
     for (int i = 0; i < NT_NODES; i++) {
-        if (g_np[i].ms == -2)
-            g_np[i].ms = -1;
-        g_node_ms[i] = g_np[i].ms;
-        if (g_np[i].ms > 0 && (best < 0 || g_np[i].ms < g_np[best].ms))
-            best = i;
+        char plain[24];
+        const char *color = "";
 
-        printf("   %d  %-12s ", i + 1, g_nodes[i].name);
-        if (g_np[i].ms > 0)
-            printf("%5d ms%s\n", g_np[i].ms, i == best ? "   ← 用这个" : "");
-        else
-            printf("   不通\n");
-        fflush(stdout);
+        if (g_node_ms[i] > 0) {
+            snprintf(plain, sizeof plain, "%d ms", g_node_ms[i]);
+            color = g_node_ms[i] <= 120 ? ui_c(UI_GRN) : "";
+        } else if (g_node_ms[i] == -1) {
+            snprintf(plain, sizeof plain, "不通");
+            color = ui_c(UI_RED);
+        } else {
+            snprintf(plain, sizeof plain, "?");
+        }
+
+        printf("  %s%d%s  ", ui_c(UI_CYA), i + 1, ui_c(UI_RST));
+        ui_pad(g_nodes[i].name, NODE_LABEL_W);
+
+        for (int k = ui_w(plain); k < 8; k++)
+            putchar(' ');
+        printf("%s%s%s\n", color, plain, ui_c(UI_RST));
+    }
+}
+
+/* probe=1 先测速；返回选中的节点下标，0 表示直连 */
+int nt_pick_node(int probe)
+{
+    char line[80];
+
+    if (!isatty(STDIN_FILENO)) {
+        int cur = node_current();
+        return cur >= 0 ? cur : 0;
     }
 
-    if (best < 0) {
-        printf("  全都不通，先按原来的配置试\n");
-        return -1;
+    if (probe) {
+        printf("  %s正在测速...%s\n\n", ui_c(UI_DIM), ui_c(UI_RST));
+        nodes_probe_all();
     }
 
-    if (conf_write(g_nodes[best].prefix, "") != 0)
-        return -1;
+    nodes_print();
 
-    return 0;
+    int def = node_current();
+    if (def < 0)
+        def = 0;
+
+    printf("\n  %s选择节点 [1-%d]（回车 = %d %s）:%s ",
+           ui_c(UI_DIM), NT_NODES, def + 1, g_nodes[def].name, ui_c(UI_RST));
+    fflush(stdout);
+
+    if (fgets(line, sizeof line, stdin)) {
+        char c = line[0];
+        if (c >= '1' && c <= '9' && c - '1' < NT_NODES)
+            def = c - '1';
+    }
+
+    g_node = def;
+    conf_write(g_nodes[def].prefix, "");
+
+    printf("  %s✓%s 使用 %s\n", ui_c(UI_GRN), ui_c(UI_RST), g_nodes[def].name);
+    return def;
 }
 
 static void usage_update(void)
@@ -1382,8 +1367,7 @@ int cmd_update(int argc, char **argv)
         return 2;
     }
 
-    printf("当前版本: %s (%s)\n", NT_VERSION, NT_ABI);
-    printf("检查清单: %s\n", url);
+    printf("  %s检查更新...%s\n", ui_c(UI_DIM), ui_c(UI_RST));
 
     membuf_t mb = { 0 };
     if (http_fetch(url, mem_sink, &mb, 0) != 0 || !mb.data) {
@@ -1399,22 +1383,24 @@ int cmd_update(int argc, char **argv)
         return 1;
     }
 
-    printf("最新版本: %s\n", latest);
-
     int newer = cmp_version(latest, NT_VERSION) > 0;
     if (!newer && !force) {
         if (cmp_version(latest, NT_VERSION) == 0)
-            printf("已是最新版本。\n");
+            printf("  %s✓%s 已是最新版本 %s\n",
+                   ui_c(UI_GRN), ui_c(UI_RST), NT_VERSION);
         else
-            printf("清单里的版本不比当前新，不降级。（--force 可强制）\n");
+            printf("  %s·%s 线上版本 %s 比当前旧，不降级（--force 可强制）\n",
+                   ui_c(UI_DIM), ui_c(UI_RST), latest);
         free(mb.data);
         return 0;
     }
     if (check_only) {
-        printf("有新版本可用。\n");
+        printf("  %s·%s 有新版本 %s\n", ui_c(UI_CYA), ui_c(UI_RST), latest);
         free(mb.data);
         return 0;
     }
+    printf("  %s↓%s %s → %s  正在下载\n",
+           ui_c(UI_CYA), ui_c(UI_RST), NT_VERSION, latest);
 
     char key[64], dl_url[2600], sha[80];
     snprintf(key, sizeof key, "%s.url", NT_ABI);
@@ -1446,7 +1432,6 @@ int cmd_update(int argc, char **argv)
     char tmp[1200];
     snprintf(tmp, sizeof tmp, "%s.new.%d", self, (int)getpid());
 
-    printf("下载: %s\n", dl_url);
     if (download_verify_ex(dl_url, tmp, sha, 1) != 0) {
         unlink(tmp);
         return 1;
@@ -1465,7 +1450,8 @@ int cmd_update(int argc, char **argv)
     }
 
     g_updated = 1;
-    printf("已更新: %s -> %s\n", NT_VERSION, latest);
+    printf("  %s✓%s 已更新到 %s，重启生效\n",
+           ui_c(UI_GRN), ui_c(UI_RST), latest);
     return 0;
 }
 

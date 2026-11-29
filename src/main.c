@@ -26,6 +26,7 @@
 #endif
 
 #include "updater.h"
+#include "ui.h"
 #include "version.h"
 
 static const char *g_self = "nativetool";
@@ -174,7 +175,7 @@ static int cmd_sleep(const char *arg)
 static void usage(void)
 {
     printf("用法: %s [命令] [参数]\n\n", g_self);
-    printf("不带参数启动：公告 → 测速选节点 → 检查更新 → 菜单\n\n");
+    printf("不带参数启动：公告 → 选节点（带测速）→ 检查更新 → 菜单\n\n");
     printf("命令:\n");
     printf("  info              设备 / 进程信息\n");
     printf("  update [--check]  检查并更新自己（--force 强制重下）\n");
@@ -187,11 +188,15 @@ static void usage(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* 启动流程                                                            */
+/* 启动流程 */
 
 static void banner(void)
 {
-    printf("\n  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
+    printf("\n  %snativetool%s %s  %s·%s  %s%s%s\n",
+           ui_c(UI_B), ui_c(UI_RST), NT_VERSION,
+           ui_c(UI_DIM), ui_c(UI_RST),
+           ui_c(UI_DIM), NT_ABI, ui_c(UI_RST));
+    ui_rule(44);
 }
 
 static void notice_show(void)
@@ -201,21 +206,26 @@ static void notice_show(void)
         free(txt);
         return;
     }
+
     size_t n = strlen(txt);
     while (n > 0 && (txt[n - 1] == '\n' || txt[n - 1] == '\r'))
         n--;
-    printf("\n  ┌─ 公告 ─────────────────────────────\n");
-    size_t i = 0;
+
+    printf("\n");
+    size_t i = 0, first = 1;
     while (i < n) {
         size_t j = i;
         while (j < n && txt[j] != '\n')
             j++;
-        printf("  │ ");
+        if (first) {
+            printf("  %s▌ 公告%s\n", ui_c(UI_CYA), ui_c(UI_RST));
+            first = 0;
+        }
+        printf("  %s▌%s ", ui_c(UI_CYA), ui_c(UI_RST));
         fwrite(txt + i, 1, j - i, stdout);
         printf("\n");
         i = (j < n) ? j + 1 : j;
     }
-    printf("  └────────────────────────────────────\n");
     free(txt);
 }
 
@@ -229,9 +239,10 @@ static int update_once(int argc, char **argv)
 static void restart_self(char **argv)
 {
     char self[1024];
+
     if (nt_self_path(self, sizeof self) != 0)
         return;
-    printf("\n  已换成新版本，重启生效...\n");
+    printf("\n  %s↻%s 重启中...\n", ui_c(UI_DIM), ui_c(UI_RST));
     execv(self, argv);
 }
 
@@ -241,15 +252,18 @@ static int cmd_menu(void)
 
     for (;;) {
         printf("\n");
-        printf("  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
-        printf("  ────────────────────────────\n");
-        printf("  1  设备信息\n");
-        printf("  2  检查并安装更新\n");
-        printf("  3  下载节点（测速）\n");
-        printf("  4  版本\n");
-        printf("  5  帮助\n");
-        printf("  0  退出\n");
-        printf("  请输入数字后回车（直接回车 = 1）: ");
+        ui_rule(44);
+        printf("  %s1%s  ", ui_c(UI_CYA), ui_c(UI_RST));
+        ui_pad("设备信息", 16);
+        printf("  %s2%s  检查并安装更新\n", ui_c(UI_CYA), ui_c(UI_RST));
+        printf("  %s3%s  ", ui_c(UI_CYA), ui_c(UI_RST));
+        ui_pad("下载节点", 16);
+        printf("  %s4%s  版本\n", ui_c(UI_CYA), ui_c(UI_RST));
+        printf("  %s5%s  ", ui_c(UI_CYA), ui_c(UI_RST));
+        ui_pad("帮助", 16);
+        printf("  %s0%s  退出\n", ui_c(UI_CYA), ui_c(UI_RST));
+        ui_rule(44);
+        printf("  %s选择 [0-5，回车 = 1]:%s ", ui_c(UI_DIM), ui_c(UI_RST));
         fflush(stdout);
 
         if (!fgets(line, sizeof line, stdin)) {
@@ -258,21 +272,22 @@ static int cmd_menu(void)
         }
 
         char c = line[0];
+
         if (c == '\0' || c == '\n' || c == '1' || c == 'i') {
             cmd_info();
         } else if (c == '2' || c == 'u') {
             if (update_once(0, NULL))
-                return 0;      /* 让 main 重启 */
+                return 1;
         } else if (c == '3' || c == 'n') {
-            nt_cmd_nodes();
+            nt_pick_node(1);
         } else if (c == '4' || c == 'v') {
-            printf("  %s %s (%s)\n", g_self, NT_VERSION, NT_ABI);
+            printf("  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
         } else if (c == '5' || c == 'h') {
             usage();
         } else if (c == '0' || c == 'q' || c == 'Q') {
             return 0;
         } else {
-            printf("  只能输入 0-5。\n");
+            printf("  %s只能输入 0-5%s\n", ui_c(UI_RED), ui_c(UI_RST));
         }
     }
 }
@@ -289,15 +304,13 @@ int main(int argc, char **argv)
             return 0;
         }
         banner();
-        nt_autoselect_node();
         notice_show();
+        nt_pick_node(1);
         if (update_once(0, NULL)) {
             restart_self(argv);
             return 0;
         }
         if (cmd_menu() != 0)
-            return 0;
-        if (nt_updated())
             restart_self(argv);
         return 0;
     }
@@ -327,9 +340,9 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "update"))
         return cmd_update(argc - 2, argv + 2);
     if (!strcmp(cmd, "nodes") || !strcmp(cmd, "--nodes"))
-        return nt_cmd_nodes();
+        return nt_pick_node(1);
     if (!strcmp(cmd, "version")) {
-        printf("%s %s (%s)\n", g_self, NT_VERSION, NT_ABI);
+        printf("nativetool %s (%s)\n", NT_VERSION, NT_ABI);
         return 0;
     }
     if (!strcmp(cmd, "help") || !strcmp(cmd, "-h") || !strcmp(cmd, "--help")) {
