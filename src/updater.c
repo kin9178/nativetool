@@ -37,6 +37,7 @@
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/sha256.h"
+#include "mbedtls/aes.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 
@@ -665,7 +666,7 @@ static void hex_digest(const unsigned char *d, char *out)
     out[64] = '\0';
 }
 
-static int download_verify(const char *url, const char *dest, const char *expect_sha)
+static int download_verify_ex(const char *url, const char *dest, const char *expect_sha, int want_elf)
 {
     file_sink_t f;
     f.fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0755);
@@ -711,7 +712,7 @@ static int download_verify(const char *url, const char *dest, const char *expect
         printf("   sha256  %s (清单未提供，未校验)\n", hex);
     }
 
-    if (check_elf(dest) != 0) {
+    if (want_elf && check_elf(dest) != 0) {
         unlink(dest);
         return -1;
     }
@@ -755,12 +756,6 @@ int nt_download_to_mem(const char *url, const char *expect_sha,
             free(b.data);
             return NT_DL_SHA;
         }
-    }
-
-    if (b.len < 4 || memcmp(b.data, "\x7f" "ELF", 4) != 0) {
-        fprintf(stderr, "%s: 下载到的不是 ELF 文件\n", g_prog);
-        free(b.data);
-        return NT_DL_ELF;
     }
 
     *out    = b.data;
@@ -1146,7 +1141,7 @@ int cmd_update(int argc, char **argv)
     snprintf(tmp, sizeof tmp, "%s.new.%d", self, (int)getpid());
 
     printf("下载: %s\n", dl_url);
-    if (download_verify(dl_url, tmp, sha) != 0) {
+    if (download_verify_ex(dl_url, tmp, sha, 1) != 0) {
         unlink(tmp);
         return 1;
     }
@@ -1193,9 +1188,14 @@ char *nt_fetch_text(const char *url)
     return mb.data;
 }
 
+int nt_download_verify_raw(const char *url, const char *dest, const char *expect_sha)
+{
+    return download_verify_ex(url, dest, expect_sha, 0);
+}
+
 int nt_download_verify(const char *url, const char *dest, const char *expect_sha)
 {
-    return download_verify(url, dest, expect_sha);
+    return download_verify_ex(url, dest, expect_sha, 1);
 }
 
 const char *nt_manifest_url(void)
@@ -1211,6 +1211,64 @@ void nt_apply_mirror(char *url, size_t n)
 int nt_self_path(char *buf, size_t n)
 {
     return self_path(buf, n) > 0 ? 0 : -1;
+}
+
+
+/* ---- 本体解密 ---------------------------------------------------- *
+ * 磁盘上的本体是 AES-256-CBC 密文：前 16 字节 IV，后面是密文。
+ * 密钥编在引导器里，所以只有引导器能把它解开跑起来。
+ * 说清楚：这是防止"直接拿去执行/被随手改掉"，不是防住有耐心的逆向。
+ */
+static const unsigned char NT_PAYLOAD_KEY[32] = {
+    0x9f, 0x3c, 0x1d, 0x7a, 0x5b, 0x2e, 0x86, 0x40, 0xc1, 0xa9, 0xd4, 0xf6, 0xb8, 0xe2, 0x03, 0x17, 0x57, 0xac, 0x6e, 0x8d, 0x2f, 0x40, 0x91, 0xb3, 0xc7, 0xd5, 0xa6, 0xe8, 0xf1, 0x02, 0x93, 0x84
+};
+
+int nt_decrypt_payload(const unsigned char *in, size_t inlen,
+                       unsigned char **out, size_t *outlen)
+{
+    if (inlen < 32 || ((inlen - 16) & 15u) != 0)
+        return -1;
+
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+
+    if (mbedtls_aes_setkey_dec(&aes, NT_PAYLOAD_KEY, 256) != 0) {
+        mbedtls_aes_free(&aes);
+        return -1;
+    }
+
+    unsigned char iv[16];
+    memcpy(iv, in, 16);
+
+    size_t n = inlen - 16;
+    unsigned char *buf = malloc(n);
+    if (!buf) {
+        mbedtls_aes_free(&aes);
+        return -1;
+    }
+
+    if (mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, n, iv, in + 16, buf) != 0) {
+        free(buf);
+        mbedtls_aes_free(&aes);
+        return -1;
+    }
+    mbedtls_aes_free(&aes);
+
+    unsigned pad = buf[n - 1];
+    if (pad < 1 || pad > 16 || (size_t)pad > n) {
+        free(buf);
+        return -1;
+    }
+    for (size_t i = n - pad; i < n; i++) {
+        if (buf[i] != pad) {
+            free(buf);
+            return -1;
+        }
+    }
+
+    *out    = buf;
+    *outlen = n - pad;
+    return 0;
 }
 
 int nt_conf_mode(void)

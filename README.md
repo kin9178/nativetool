@@ -106,59 +106,56 @@ gh release create v1.1.1 dist/* --title 1.1.1 --notes "修了什么"
 
 没有 `gh` 就在网页上 `releases/new`，把 `dist/` 下 4 个文件拖上去。注意 `latest.txt` 名字别改。
 
-## 运行形态：云取本体，不落地
+## 运行形态：密文留在磁盘，只有引导器能跑
 
-引导器只有**一个文件名** `nativetool`。默认是「云模式」：
+本体是**加密**之后留在磁盘上的：
 
 ```
-启动 → 取清单 → 下载本体到内存（约 11 KB）→ 校验 sha256 → memfd 执行
+/data/local/tmp/nativetool                      引导器（唯一需要手动推的文件）
+/data/local/tmp/.nativetool/nativetool-payload  AES-256-CBC 密文（前 16 字节 IV）
+/data/local/tmp/.nativetool/payload.version     密文对应的版本号
+/data/local/tmp/.nativetool/conf                可选，换过镜像/模式才会有
 ```
 
-本体不在磁盘上落地，也没有版本号文件；进程退出、内存释放，**文件系统上什么都不留**。
+启动流程：
 
-| | 云模式（默认） | 缓存模式 |
+```
+取清单 → 本地密文版本旧就下载新密文（校验 sha256）→ 读密文
+      → 内存里解密（密钥编在引导器里）→ 校验 ELF 头 → memfd 执行
+```
+
+磁盘上**没有明文本体**：直接拿 `nativetool-payload` 去执行，得到的是一串乱码
+（`chmod 755` 之后执行会报 Exec format error 之类）。只有 `nativetool` 能把它解开。
+
+想连密文都不留，加 `--cloud`：每次从云端下载到内存，解完直接跑，磁盘一个字节不写。
+
+| | 加密缓存（默认） | 云（`--cloud`） |
 | --- | --- | --- |
-| 每次启动 | 下载 11 KB + TLS 握手 | 直接 exec 本地文件 |
-| 磁盘占用 | 0 | 约 11 KB |
-| 断网 | 起不来 | 能用旧本体 |
-| 适用 | 想保持干净、版本永远最新 | 嫌启动慢、网络不稳 |
-
-设备上的布局：
-
-```
-/data/local/tmp/nativetool             引导器（唯一需要手动推的文件）
-/data/local/tmp/.nativetool/conf       可选，只有你换过镜像/改过模式才会有
-/data/local/tmp/.nativetool/payload    只有缓存模式才有
-```
+| 磁盘 | 约 11 KB 密文 | 0 |
+| 启动 | 本地读 + 解密 | 下载 + 解密 |
+| 断网 | 能用 | 不能用 |
 
 ```bash
-nativetool              # 云取本体然后跑（第一次就要联网）
-nativetool --cache      # 这次改用缓存模式（顺手把本体缓存下来）
-nativetool --update     # 只验证云端本体可下载、校验通过，不启动
-nativetool --version    # 看引导器版本和当前模式
+nativetool              # 正常启动
+nativetool --update     # 只下载并验证密文，不启动
+nativetool --cloud      # 这次不落地
+nativetool --force      # 强制重下密文
+nativetool --version    # 引导器版本、模式、密文路径
 nativetool info         # 参数原样传给本体
 ```
 
-切成缓存模式是持久的，写进 `.nativetool/conf`：
-
-```bash
-echo "mode=cache" >> /data/local/tmp/.nativetool/conf
-```
-
-清单里两组键：
+清单里本体有三种地址，引导器优先用密文那种：
 
 ```
-payload.version=2.1.0
-payload.arm64-v8a.url=.../nativetool-payload-arm64-v8a
+payload.version=2.2.0
+payload.arm64-v8a.enc.url=.../nativetool-payload-arm64-v8a.enc
+payload.arm64-v8a.enc.sha256=...
+payload.arm64-v8a.url=.../nativetool-payload-arm64-v8a        （明文，留给老版本）
 payload.arm64-v8a.sha256=...
-launcher.version=1.1.0
-launcher.arm64-v8a.url=.../nativetool-launcher-arm64-v8a
-launcher.arm64-v8a.sha256=...
 ```
 
-唯一还会写盘的两处：引导器自己的新版本（替换正在跑的 `nativetool`，下次启动生效），以及你主动开了缓存模式。
-
-> memfd 执行在个别设备/系统版本上可能被 SELinux 拦（W^X）。真被拦了引导器会打一行「内存执行被拦」，自动退回缓存模式，不影响使用。
+密钥是编进引导器的对称密钥，防的是「随手拿走直接跑 / 拷到别的机器上跑」，
+**不是**防住有耐心的逆向——这个要说清楚，别当密码学保护用。
 
 ## 设备上更新
 

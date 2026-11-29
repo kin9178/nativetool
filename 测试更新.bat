@@ -19,34 +19,39 @@ if errorlevel 1 (
 set "LAUNCHER=build\arm64-v8a\nativetool"
 if not exist "%LAUNCHER%" set "LAUNCHER=dist\nativetool-launcher-arm64-v8a"
 
-echo === 1. 推一个新的引导器 ===
+echo === 1. 推引导器 ===
 "%ADB%" push "%LAUNCHER%" /data/local/tmp/nativetool || goto :fail
 "%ADB%" shell chmod 755 /data/local/tmp/nativetool || goto :fail
 
 echo.
-echo === 2. 清掉 .nativetool（模拟"干干净净一开始"）===
+echo === 2. 清空 .nativetool，从零开始 ===
 "%ADB%" shell rm -rf /data/local/tmp/.nativetool
 
 echo.
-echo === 3. 看看本地有什么 ===
-"%ADB%" shell ls -a /data/local/tmp
-
-echo.
-echo === 4. --version（应该是 云 模式）===
+echo === 3. 版本与模式 ===
 "%ADB%" shell /data/local/tmp/nativetool --version
 
 echo.
-echo === 5. --update（只验证云端本体，不落地）===
+echo === 4. 下载密文本体并验证（--update，不启动）===
 "%ADB%" shell /data/local/tmp/nativetool --update
 
 echo.
-echo === 6. 真正启动一次（内存执行本体）===
-"%ADB%" shell -t /data/local/tmp/nativetool
+echo === 5. 看看留下了什么 ===
+"%ADB%" shell ls -a /data/local/tmp
+"%ADB%" shell ls -la /data/local/tmp/.nativetool
 
 echo.
-echo === 7. 再看一眼：应该还是没有 payload 文件 ===
-"%ADB%" shell ls -a /data/local/tmp
-"%ADB%" shell ls -a /data/local/tmp/.nativetool
+echo === 6. 密文头 4 字节（不该是 7f 45 4c 46）===
+"%ADB%" shell od -An -tx1 -N4 /data/local/tmp/.nativetool/nativetool-payload
+
+echo.
+echo === 7. 正常运行（引导器解密后内存执行）===
+"%ADB%" shell /data/local/tmp/nativetool info
+
+echo.
+echo === 8. 用普通方式直接执行密文，必定失败 ===
+"%ADB%" shell chmod 755 /data/local/tmp/.nativetool/nativetool-payload
+"%ADB%" shell /data/local/tmp/.nativetool/nativetool-payload
 
 pause
 exit /b 0

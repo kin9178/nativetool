@@ -1,16 +1,19 @@
 /*
  * nativetool 引导器（launcher）
  *
- * 默认「云模式」：本体不在磁盘上落地。每次启动取清单 → 把本体整段下载到内存
- * → 校验 sha256 → 塞进 memfd 直接执行。跑完进程一退，内存一扔，文件系统上
- * 什么都不留（只有引导器自己那一个文件）。
+ * 本体以「加密文件」的形式留在磁盘上，只有引导器能解开：
  *
- * 嫌每次下载 11 KB 慢，就开「缓存模式」：本体放在 <程序目录>/.nativetool/payload，
- * 清单版本变了才重下。两种模式共用同一个清单。
+ *   .nativetool/nativetool-payload   AES-256-CBC 密文（前 16 字节 IV）
+ *   .nativetool/payload.version      密文对应的版本号
  *
- * 唯一还会写盘的两处：
- *   - 引导器自己的新版本（替换掉正在跑的 nativetool，下次启动生效）
- *   - 缓存模式下的 .nativetool/ 目录
+ * 启动流程：
+ *   取清单 → 本地密文版本旧/没有就下载新密文（校验 sha256）→ 读密文
+ *   → 在内存里解密（密钥编在引导器里）→ 校验 ELF 头 → memfd 执行
+ *
+ * 磁盘上从头到尾没有明文本体，直接拿这个文件去执行只会得到一堆乱码。
+ * 想连密文都不留，用 --cloud：每次从云端下载到内存，解完直接跑。
+ *
+ * 唯一还会写盘的地方：引导器给自己升级（替换正在跑的 nativetool，下次生效）。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +27,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.1.1"
+#define NT_LAUNCHER_VERSION "1.2.0"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -106,40 +109,76 @@ static int dir_of_self(char *dir, size_t n)
 static void setup_paths(const char *dir)
 {
     snprintf(g_state, sizeof g_state, "%s/" NT_STATE_DIR, dir);
-    snprintf(g_payload, sizeof g_payload, "%s/" NT_PAYLOAD_NAME, g_state);
+    snprintf(g_payload, sizeof g_payload, "%s/%s", g_state, NT_PAYLOAD_NAME);
     snprintf(g_pver, sizeof g_pver, "%s/payload.version", g_state);
 }
 
 /* ------------------------------------------------------------------ */
 
-/* 把清单里 <prefix><abi> 指向的文件装到 dest（缓存模式 / 引导器自更新用）。 */
-static int update_file(const char *mb, const char *prefix, const char *dest,
-                       const char *want_ver, const char *label)
+/* 清单里本体的地址：优先密文本体，没有就退回明文 */
+static int payload_src(const char *mb, char *url, size_t un, char *sha, size_t sn)
 {
-    char key[160], url[2048] = "", sha[160] = "";
+    char key[160];
 
-    snprintf(key, sizeof key, "%s%s.url", prefix, NT_ABI);
-    nt_manifest_get(mb, key, url, sizeof url);
-    snprintf(key, sizeof key, "%s%s.sha256", prefix, NT_ABI);
-    nt_manifest_get(mb, key, sha, sizeof sha);
-
+    snprintf(key, sizeof key, "payload.%s.enc.url", NT_ABI);
+    nt_manifest_get(mb, key, url, un);
     if (!url[0]) {
-        fprintf(stderr, "%s: 清单里没有 %s%s 的地址\n", g_prog, prefix, NT_ABI);
-        return -1;
+        snprintf(key, sizeof key, "payload.%s.url", NT_ABI);
+        nt_manifest_get(mb, key, url, un);
     }
-    nt_apply_mirror(url, sizeof url);
+    if (!url[0])
+        return -1;
 
+    snprintf(key, sizeof key, "payload.%s.enc.sha256", NT_ABI);
+    nt_manifest_get(mb, key, sha, sn);
+    if (!sha[0]) {
+        snprintf(key, sizeof key, "payload.%s.sha256", NT_ABI);
+        nt_manifest_get(mb, key, sha, sn);
+    }
+
+    nt_apply_mirror(url, un);
+    return 0;
+}
+
+/* 密文文件里是不是 ELF（明文兜底时用得上） */
+static int looks_like_elf(const unsigned char *p, size_t n)
+{
+    return n >= 4 && p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F';
+}
+
+/* 把下载/读到的字节变成可执行的明文：是密文就解密，是明文就直用 */
+static int decode(const unsigned char *in, size_t inlen,
+                  unsigned char **out, size_t *outlen)
+{
+    if (looks_like_elf(in, inlen)) {
+        unsigned char *p = malloc(inlen);
+
+        if (!p)
+            return -1;
+        memcpy(p, in, inlen);
+        *out    = p;
+        *outlen = inlen;
+        return 0;
+    }
+    return nt_decrypt_payload(in, inlen, out, outlen);
+}
+
+/* 下载密文到 dest（不校验 ELF，密文当然不是 ELF） */
+static int download_blob(const char *url, const char *dest, const char *sha,
+                         const char *label)
+{
     char tmp[1400];
+
     snprintf(tmp, sizeof tmp, "%s.new.%d", dest, (int)getpid());
 
-    printf("  下载%s %s ...\n", label, want_ver);
+    printf("  下载%s ...\n", label);
     fflush(stdout);
 
-    if (nt_download_verify(url, tmp, sha) != 0) {
+    if (nt_download_verify_raw(url, tmp, sha) != 0) {
         unlink(tmp);
         return -1;
     }
-    if (chmod(tmp, 0755) != 0) {
+    if (chmod(tmp, 0600) != 0) {
         unlink(tmp);
         return -1;
     }
@@ -150,36 +189,96 @@ static int update_file(const char *mb, const char *prefix, const char *dest,
     return 0;
 }
 
-/* 把本体整段取到内存里（云模式）。成功返回 0，并把版本号写进 ver。 */
-static int fetch_payload_mem(const char *mb, unsigned char **buf, size_t *len,
-                             char *ver, size_t vn)
+/* 引导器自己的更新：失败不影响这次启动 */
+static void self_update(const char *mb)
 {
-    char key[160], url[2048] = "", sha[160] = "";
+    char lwant[64] = "", key[160], url[2048] = "", sha[160] = "";
 
-    nt_manifest_get(mb, "payload.version", ver, vn);
+    nt_manifest_get(mb, "launcher.version", lwant, sizeof lwant);
+    if (!lwant[0] || nt_cmp_version(lwant, NT_LAUNCHER_VERSION) <= 0)
+        return;
 
-    snprintf(key, sizeof key, "payload.%s.url", NT_ABI);
+    snprintf(key, sizeof key, "launcher.%s.url", NT_ABI);
     nt_manifest_get(mb, key, url, sizeof url);
-    snprintf(key, sizeof key, "payload.%s.sha256", NT_ABI);
+    snprintf(key, sizeof key, "launcher.%s.sha256", NT_ABI);
     nt_manifest_get(mb, key, sha, sizeof sha);
+    if (!url[0])
+        return;
 
-    if (!url[0]) {
-        fprintf(stderr, "%s: 清单里没有 payload.%s 的地址\n", g_prog, NT_ABI);
-        return -1;
-    }
     nt_apply_mirror(url, sizeof url);
 
-    printf("  云取本体 %s（不落地）...\n", ver[0] ? ver : "?");
-    fflush(stdout);
+    char self[1024];
+    if (nt_self_path(self, sizeof self) != 0 || !file_exists(self))
+        return;
 
-    return nt_download_to_mem(url, sha, buf, len) == NT_DL_OK ? 0 : -1;
+    char tmp[1400];
+    snprintf(tmp, sizeof tmp, "%s.new.%d", self, (int)getpid());
+
+    printf("  引导器有新版本 %s（下载中，下次启动生效）\n", lwant);
+    if (nt_download_verify(url, tmp, sha) != 0) {
+        unlink(tmp);
+        fprintf(stderr, "%s: 引导器更新失败，忽略\n", g_prog);
+        return;
+    }
+    if (chmod(tmp, 0755) != 0 || rename(tmp, self) != 0) {
+        unlink(tmp);
+        fprintf(stderr, "%s: 引导器更新失败，忽略\n", g_prog);
+    }
+}
+
+/* 磁盘上的密文本体：版本对得上就用 */
+static int load_from_disk(char *want, size_t wn, unsigned char **buf, size_t *len)
+{
+    char have[64] = "";
+
+    read_version(g_pver, have, sizeof have);
+    if (!have[0] || nt_cmp_version(want, have) > 0)
+        return -1;
+    if (!file_exists(g_payload))
+        return -1;
+
+    int fd = open(g_payload, O_RDONLY);
+    if (fd < 0)
+        return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (64 << 20)) {
+        close(fd);
+        return -1;
+    }
+
+    unsigned char *raw = malloc((size_t)st.st_size);
+    if (!raw) {
+        close(fd);
+        return -1;
+    }
+
+    size_t got = 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t r = read(fd, raw + got, (size_t)st.st_size - got);
+        if (r <= 0) {
+            free(raw);
+            close(fd);
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+
+    int rc = decode(raw, got, buf, len);
+    free(raw);
+    return rc;
 }
 
 /* 内存里的 ELF 直接执行：memfd + /proc/self/fd/N */
 static int exec_mem(const unsigned char *buf, size_t len, char **argv)
 {
-    long fd = syscall(SYS_memfd_create, "nativetool-payload", 0);
+    if (len < 4096 || !looks_like_elf(buf, len)) {
+        fprintf(stderr, "%s: 解出来的不是可执行的 ELF\n", g_prog);
+        return -1;
+    }
 
+    long fd = syscall(SYS_memfd_create, "nativetool-payload", 0);
     if (fd < 0) {
         fprintf(stderr, "%s: memfd_create 失败: %s\n", g_prog, strerror(errno));
         return -1;
@@ -211,68 +310,30 @@ static int exec_mem(const unsigned char *buf, size_t len, char **argv)
     return -1;
 }
 
-/* 缓存模式：把本体放到 .nativetool/payload 并记下版本号 */
-static int ensure_cache(const char *mb, int force)
+static char **build_argv(int argc, char **argv)
 {
-    int exists = file_exists(g_payload);
-    char want[64] = "", have[64] = "0.0.0";
+    char **nargv = calloc((size_t)argc + 1, sizeof(char *));
 
-    nt_manifest_get(mb, "payload.version", want, sizeof want);
-    if (exists)
-        read_version(g_pver, have, sizeof have);
-
-    int need = force || !exists || (want[0] && nt_cmp_version(want, have) > 0);
-
-    if (!need)
-        return 0;
-
-    printf("  缓存本体%s（%s → %s）\n",
-           exists ? "有新版本" : "还没装", have, want[0] ? want : "?");
-
-    if (mkdir_p(g_state) != 0) {
-        fprintf(stderr, "%s: 建不了 %s\n", g_prog, g_state);
-        return -1;
-    }
-    if (update_file(mb, "payload.", g_payload, want, "本体") != 0) {
-        fprintf(stderr, "%s: 本体更新失败%s\n", g_prog, exists ? "，继续用旧的" : "");
-        return exists ? 0 : -1;
-    }
-    if (want[0])
-        write_version(g_pver, want);
-    return 0;
-}
-
-/* 引导器自己的更新：失败不影响这次启动 */
-static void self_update(const char *mb)
-{
-    char lwant[64] = "";
-
-    nt_manifest_get(mb, "launcher.version", lwant, sizeof lwant);
-    if (!lwant[0] || nt_cmp_version(lwant, NT_LAUNCHER_VERSION) <= 0)
-        return;
-
-    char self[1024];
-    if (nt_self_path(self, sizeof self) != 0 || !file_exists(self))
-        return;
-
-    printf("  引导器有新版本 %s（下载中，下次启动生效）\n", lwant);
-    if (update_file(mb, "launcher.", self, lwant, "引导器") != 0)
-        fprintf(stderr, "%s: 引导器更新失败，忽略\n", g_prog);
+    if (!nargv)
+        return NULL;
+    nargv[0] = "nativetool";
+    for (int i = 1; i < argc; i++)
+        nargv[i] = argv[i];
+    nargv[argc] = NULL;
+    return nargv;
 }
 
 static void print_version(int mode)
 {
-    char have[64] = "（无，云模式不落地）";
+    char have[64] = "（无）";
 
-    if (mode == NT_MODE_CACHE)
-        read_version(g_pver, have, sizeof have);
+    read_version(g_pver, have, sizeof have);
 
     printf("%s %s（引导器）\n", g_prog, NT_LAUNCHER_VERSION);
-    printf("  模式: %s\n", mode == NT_MODE_CACHE ? "缓存" : "云");
-    printf("  本体: %s\n", have);
-    printf("  ABI : %s\n", NT_ABI);
-    if (mode == NT_MODE_CACHE)
-        printf("  目录: %s\n", g_state);
+    printf("  模式  : %s\n", mode == NT_MODE_CLOUD ? "云（不落地）" : "加密缓存");
+    printf("  本体  : %s\n", have);
+    printf("  密文  : %s\n", g_payload);
+    printf("  ABI   : %s\n", NT_ABI);
 }
 
 /* ------------------------------------------------------------------ */
@@ -295,15 +356,17 @@ int main(int argc, char **argv)
             only_update = 1;
         else if (!strcmp(argv[i], "--force"))
             force = 1;
-        else if (!strcmp(argv[i], "--cache"))
-            mode_override = NT_MODE_CACHE;
         else if (!strcmp(argv[i], "--cloud"))
             mode_override = NT_MODE_CLOUD;
+        else if (!strcmp(argv[i], "--disk"))
+            mode_override = NT_MODE_ENCRYPTED;
         else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V"))
             show_ver = 1;
     }
 
     int mode = mode_override >= 0 ? mode_override : nt_conf_mode();
+    if (mode != NT_MODE_CLOUD)
+        mode = NT_MODE_ENCRYPTED;
 
     if (show_ver) {
         print_version(mode);
@@ -314,89 +377,120 @@ int main(int argc, char **argv)
     char *mb = mu ? nt_fetch_text(mu) : NULL;
 
     if (!mb) {
-        if (mode == NT_MODE_CACHE && file_exists(g_payload)) {
-            fprintf(stderr, "%s: 取不到清单，用缓存的本体继续\n", g_prog);
-        } else {
-            fprintf(stderr, "%s: 取不到清单 %s\n", g_prog, mu ? mu : "(未配置)");
-            fprintf(stderr, "  没网或被墙的话：先让 nativetool 进菜单按 4 换镜像，\n");
-            fprintf(stderr, "  或者临时用 NATIVETOOL_MANIFEST=<清单地址> 覆盖。\n");
-            return 1;
-        }
-    }
-
-    if (mb) {
-        self_update(mb);
-
-        if (only_update && mode == NT_MODE_CLOUD) {
-            unsigned char *buf = NULL;
-            size_t len = 0;
-            char ver[64] = "";
-
-            if (fetch_payload_mem(mb, &buf, &len, ver, sizeof ver) != 0) {
-                free(mb);
-                return 1;
-            }
-            printf("  云端本体 %s 可用（%zu 字节），云模式不落地\n", ver, len);
-            free(buf);
-            free(mb);
-            return 0;
-        }
-    }
-
-    /* ---- 云模式：能跑内存版就跑内存版 ---- */
-    if (mb && mode == NT_MODE_CLOUD) {
+        /* 断网：本地密文够用就先用着 */
+        char want[64] = "", have[64] = "";
         unsigned char *buf = NULL;
         size_t len = 0;
-        char ver[64] = "";
 
-        if (fetch_payload_mem(mb, &buf, &len, ver, sizeof ver) == 0) {
-            char **nargv = calloc((size_t)argc + 2, sizeof(char *));
+        read_version(g_pver, have, sizeof have);
+        snprintf(want, sizeof want, "%s", have);
+
+        if (mode != NT_MODE_CLOUD && have[0] &&
+            load_from_disk(want, sizeof want, &buf, &len) == 0) {
+            fprintf(stderr, "%s: 取不到清单，用本地密文本体继续\n", g_prog);
+            char **nargv = build_argv(argc, argv);
             if (nargv) {
-                nargv[0] = "nativetool";
-                for (int i = 1; i < argc; i++)
-                    nargv[i] = argv[i];
-                nargv[argc] = NULL;
-
                 exec_mem(buf, len, nargv);
                 free(nargv);
             }
             free(buf);
-            fprintf(stderr, "%s: 改用缓存模式\n", g_prog);
-        } else {
-            fprintf(stderr, "%s: 云模式取不到本体，改用缓存模式\n", g_prog);
         }
-        mode = NT_MODE_CACHE;
+
+        fprintf(stderr, "%s: 取不到清单 %s\n", g_prog, mu ? mu : "(未配置)");
+        fprintf(stderr, "  没网或被墙的话：nativetool --source 换镜像，\n");
+        fprintf(stderr, "  或者临时用 NATIVETOOL_MANIFEST=<清单地址> 覆盖。\n");
+        return 1;
     }
 
-    /* ---- 缓存模式 ---- */
-    if (mb) {
-        if (ensure_cache(mb, force) != 0 || !file_exists(g_payload)) {
-            free(mb);
-            fprintf(stderr, "%s: 没有可运行的本体\n", g_prog);
-            return 1;
-        }
-    } else if (!file_exists(g_payload)) {
-        fprintf(stderr, "%s: 没有可运行的本体\n", g_prog);
+    self_update(mb);
+
+    char want[64] = "", url[2048] = "", sha[160] = "";
+    nt_manifest_get(mb, "payload.version", want, sizeof want);
+
+    if (payload_src(mb, url, sizeof url, sha, sizeof sha) != 0) {
+        free(mb);
+        fprintf(stderr, "%s: 清单里没有本体的地址\n", g_prog);
         return 1;
+    }
+
+    unsigned char *buf = NULL;
+    size_t len = 0;
+    int have = 0;
+
+    /* ---- 1. 本地密文：版本够新就直接用 ---- */
+    if (mode != NT_MODE_CLOUD && !force) {
+        char have_ver[64] = "";
+
+        read_version(g_pver, have_ver, sizeof have_ver);
+        if (have_ver[0] && nt_cmp_version(want, have_ver) <= 0 &&
+            file_exists(g_payload) && load_from_disk(want, sizeof want, &buf, &len) == 0) {
+            have = 1;
+        }
+    }
+
+    /* ---- 2. 下载（云模式只进内存，缓存模式写密文文件）---- */
+    if (!have) {
+        if (mode == NT_MODE_CLOUD) {
+            printf("  云取本体 %s（不落地）...\n", want[0] ? want : "?");
+            fflush(stdout);
+            if (nt_download_to_mem(url, sha, &buf, &len) != 0) {
+                free(mb);
+                return 1;
+            }
+            have = 1;
+        } else {
+            if (mkdir_p(g_state) != 0) {
+                fprintf(stderr, "%s: 建不了 %s，改用云模式\n", g_prog, g_state);
+                mode = NT_MODE_CLOUD;
+            } else {
+                if (download_blob(url, g_payload, sha, "本体") == 0) {
+                    if (want[0])
+                        write_version(g_pver, want);
+                    if (load_from_disk(want, sizeof want, &buf, &len) == 0)
+                        have = 1;
+                    else
+                        fprintf(stderr, "%s: 本地密文解不开，改用云模式\n", g_prog);
+                } else {
+                    fprintf(stderr, "%s: 下载失败，改用云模式\n", g_prog);
+                }
+                if (!have) {
+                    mode = NT_MODE_CLOUD;
+                    printf("  云取本体 %s（不落地）...\n", want[0] ? want : "?");
+                    if (nt_download_to_mem(url, sha, &buf, &len) != 0) {
+                        free(mb);
+                        return 1;
+                    }
+                    have = 1;
+                }
+            }
+        }
     }
     free(mb);
 
-    if (only_update)
-        return 0;
-
-    char **nargv = calloc((size_t)argc + 1, sizeof(char *));
-    if (!nargv) {
-        fprintf(stderr, "%s: 内存不足\n", g_prog);
+    if (!have) {
+        fprintf(stderr, "%s: 没有可运行的本体\n", g_prog);
         return 1;
     }
-    nargv[0] = "nativetool";
-    for (int i = 1; i < argc; i++)
-        nargv[i] = argv[i];
-    nargv[argc] = NULL;
 
-    execv(g_payload, nargv);
+    if (only_update) {
+        printf("  本体 %s 已就绪（模式: %s）\n",
+               want[0] ? want : "?",
+               mode == NT_MODE_CLOUD ? "云" : "加密缓存");
+        free(buf);
+        return 0;
+    }
 
-    fprintf(stderr, "%s: 启动本体失败: %s\n", g_prog, strerror(errno));
+    char **nargv = build_argv(argc, argv);
+    if (!nargv) {
+        fprintf(stderr, "%s: 内存不足\n", g_prog);
+        free(buf);
+        return 1;
+    }
+
+    exec_mem(buf, len, nargv);
+
+    fprintf(stderr, "%s: 启动本体失败\n", g_prog);
     free(nargv);
+    free(buf);
     return 1;
 }

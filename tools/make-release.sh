@@ -69,6 +69,23 @@ for ABI in $ABIS; do
     L_SUM="$(sha_of "dist/$L_NAME")"
     P_SUM="$(sha_of "dist/$P_NAME")"
 
+    # 给引导器用的密文本体
+    P_ENC="dist/$P_NAME.enc"
+    if command -v node >/dev/null 2>&1; then
+        node tools/encrypt.js "dist/$P_NAME" "$P_ENC"
+    elif command -v openssl >/dev/null 2>&1; then
+        KEY_HEX=9f3c1d7a5b2e8640c1a9d4f6b8e2031757ac6e8d2f4091b3c7d5a6e8f1029384
+        IV_HEX="$(openssl rand -hex 16)"
+        openssl enc -aes-256-cbc -K "$KEY_HEX" -iv "$IV_HEX" -nosalt \
+            -in "dist/$P_NAME" -out "dist/$P_NAME.ct"
+        printf '%s' "$IV_HEX" | xxd -r -p > "dist/$P_NAME.iv"
+        cat "dist/$P_NAME.iv" "dist/$P_NAME.ct" > "$P_ENC"
+        rm -f "dist/$P_NAME.ct" "dist/$P_NAME.iv"
+    else
+        echo "缺少 node / openssl，没法加密本体" >&2; exit 1
+    fi
+    P_ENC_SUM="$(sha_of "$P_ENC")"
+
     # 老版本（1.x 单文件）认下面这两行，让它能平滑升到引导器
     {
         echo "version=$PAYLOAD_VERSION"
@@ -80,6 +97,8 @@ for ABI in $ABIS; do
         echo "payload.version=$PAYLOAD_VERSION"
         echo "payload.$ABI.url=$BASE/$P_NAME"
         echo "payload.$ABI.sha256=$P_SUM"
+        echo "payload.$ABI.enc.url=$BASE/$P_NAME.enc"
+        echo "payload.$ABI.enc.sha256=$P_ENC_SUM"
         echo "launcher.version=$LAUNCHER_VERSION"
         echo "launcher.$ABI.url=$BASE/$L_NAME"
         echo "launcher.$ABI.sha256=$L_SUM"

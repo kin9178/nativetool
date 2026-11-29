@@ -9,6 +9,7 @@
 /* 云模式 / 缓存模式 */
 #define NT_MODE_CLOUD 0
 #define NT_MODE_CACHE 1
+#define NT_MODE_ENCRYPTED 2
 
 /* nt_download_to_mem 的返回值 */
 #define NT_DL_OK   0
@@ -48,6 +49,13 @@ void nt_apply_mirror(char *url, size_t n);
 /* 下载到内存并校验 sha256 + ELF 头（云模式用） */
 int nt_download_to_mem(const char *url, const char *expect_sha,
                        unsigned char **out, size_t *outlen);
+
+/* 解密密文本体（AES-256-CBC，前 16 字节 IV），成功返回 0，*out 由调用方 free */
+int nt_decrypt_payload(const unsigned char *in, size_t inlen,
+                       unsigned char **out, size_t *outlen);
+
+/* 下载 + 校验 sha256（不校验 ELF，用于密文本体） */
+int nt_download_verify_raw(const char *url, const char *dest, const char *expect_sha);
 
 /* 当前模式：NT_MODE_CLOUD / NT_MODE_CACHE */
 int nt_conf_mode(void);
