@@ -62,10 +62,6 @@ int nt_autoselect_node(void);
 int nt_download_to_mem(const char *url, const char *expect_sha,
                        unsigned char **out, size_t *outlen);
 
-/* 解密密文本体（AES-256-CBC，前 16 字节 IV），成功返回 0，*out 由调用方 free */
-int nt_decrypt_payload(const unsigned char *in, size_t inlen,
-                       unsigned char **out, size_t *outlen);
-
 /* 下载 + 校验 sha256（不校验 ELF，用于密文本体） */
 int nt_download_verify_raw(const char *url, const char *dest, const char *expect_sha);
 

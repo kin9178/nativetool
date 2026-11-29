@@ -7,13 +7,13 @@
  *   [2] 节点      并发测速，自动选最快的
  *   [3] 清单      拉 latest.txt
  *   [4] 自更新    引导器有新版本就下载，然后 exec 新版本自己
- *   [5] 本体      下载包 → 校验 → 覆盖本地包 → 解密 → memfd 执行
+ *   [5] 本体      下载包 → 覆盖本地包 → 校验 → memfd 执行
  *
  * 磁盘上只有一个文件：
  *
  *   <程序目录>/.nativetool/bundle
  *
- * 它同时装着：本体密文、本体版本、引导器版本、最低版本、公告、当前节点。
+ * 它同时装着：本体、本体版本、引导器版本、最低版本、公告、当前节点。
  * 没有 conf、没有 notice.txt、没有 payload.version —— 全部在这一个包里。
  *
  * 包的格式（文本头 + 二进制体）：
@@ -27,7 +27,7 @@
  *   notice.len=230\n
  *   mirror=https://gh-proxy.com/\n
  *   \n
- *   <payload.len 字节密文><notice.len 字节公告>
+ *   <payload.len 字节本体><notice.len 字节公告>
  */
 
 #define _GNU_SOURCE
@@ -50,7 +50,7 @@
 #  endif
 #endif
 
-#define NT_LAUNCHER_VERSION "3.0.0"
+#define NT_LAUNCHER_VERSION "3.0.1"
 #define NT_BUNDLE_MAGIC     "NTB1"
 #define NT_BUNDLE_MAX       (64L << 20)
 
@@ -70,11 +70,6 @@ static const char *self_path(void)
     return p;
 }
 
-static int file_exists(const char *p)
-{
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
-}
 
 static int mkdir_p(const char *path)
 {
@@ -273,15 +268,14 @@ static int looks_like_elf(const unsigned char *p, size_t n)
 
 static int decode(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen)
 {
-    if (looks_like_elf(in, inlen)) {
-        unsigned char *c = malloc(inlen);
-        if (!c) return -1;
-        memcpy(c, in, inlen);
-        *out = c; *outlen = inlen;
-        return 0;
-    }
-    if (nt_decrypt_payload(in, inlen, out, outlen) != 0) return -1;
-    return looks_like_elf(*out, *outlen) ? 0 : -1;
+    if (!looks_like_elf(in, inlen))
+        return -1;
+
+    unsigned char *c = malloc(inlen);
+    if (!c) return -1;
+    memcpy(c, in, inlen);
+    *out = c; *outlen = inlen;
+    return 0;
 }
 
 static int exec_mem(const unsigned char *buf, size_t len, char **argv)
@@ -440,7 +434,7 @@ static void usage(void)
     printf("  --version        只打印版本\n");
     printf("  -h, --help       这个帮助\n\n");
     printf("只有一个文件：%s\n", g_bundle);
-    printf("（本体密文 / 本体版本 / 引导器版本 / 最低版本 / 公告 / 节点 全在里面）\n");
+    printf("（本体 / 本体版本 / 引导器版本 / 最低版本 / 公告 / 节点 全在里面）\n");
 }
 
 int main(int argc, char **argv)
@@ -506,21 +500,18 @@ int main(int argc, char **argv)
 
     char *mb = (mu && mu[0]) ? nt_fetch_text(mu) : NULL;
     if (!mb) {
-        printf("  ! 网络不通\n");
-        if (!have) { if (b.raw) bundle_free(&b); return 1; }
-        printf("  用本地包接着跑\n");
-        int rc = run_bundle(&b, argc, argv);
-        bundle_free(&b);
-        return rc;
+        printf("  ! 拉不到清单：网络不通或当前节点失效\n");
+        printf("  换节点重试：./nativetool --nodes\n");
+        if (b.raw) bundle_free(&b);
+        return 1;
     }
     size_t mblen = strlen(mb);
 
     if (mblen < 8) {
-        printf("  ! 清单是空的\n");
+        printf("  ! 清单是空的，发布端可能没上传 latest.txt\n");
         free(mb);
-        int rc = have ? run_bundle(&b, argc, argv) : 1;
-        if (have) bundle_free(&b);
-        return rc;
+        if (b.raw) bundle_free(&b);
+        return 1;
     }
 
     /* ---------- [4] 引导器自更新 ---------- */
@@ -556,9 +547,9 @@ int main(int argc, char **argv)
     snprintf(key, sizeof key, "bundle.%s.sha256", NT_ABI);
     nt_manifest_get(mb, key, sha, sizeof sha);
     if (!url[0]) {
-        snprintf(key, sizeof key, "payload.%s.enc.url", NT_ABI);
+        snprintf(key, sizeof key, "payload.%s.url", NT_ABI);
         nt_manifest_get(mb, key, url, sizeof url);
-        snprintf(key, sizeof key, "payload.%s.enc.sha256", NT_ABI);
+        snprintf(key, sizeof key, "payload.%s.sha256", NT_ABI);
         nt_manifest_get(mb, key, sha, sizeof sha);
     }
     if (!url[0]) {
