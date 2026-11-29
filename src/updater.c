@@ -27,6 +27,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -233,8 +235,17 @@ static int conn_open(conn_t *c, const char *host, const char *port)
 
     ret = mbedtls_net_connect(&c->net, host, port, MBEDTLS_NET_PROTO_TCP);
     if (ret != 0) {
-        tls_error(host, ret);
+        fprintf(stderr, "%s: 连不上 %s:%s（mbedtls -0x%04x）\n",
+                g_prog, host, port, (unsigned)-ret);
+        fprintf(stderr, "  这个程序直连 GitHub，手机必须能访问 github.com。\n");
         goto fail;
+    }
+
+    {
+        /* 不设超时的话，TCP 连上但对方不回包时会一直阻塞，看着像死机。 */
+        struct timeval tv = { 10, 0 };
+        setsockopt(c->net.fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+        setsockopt(c->net.fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof tv);
     }
 
     ret = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
@@ -247,6 +258,7 @@ static int conn_open(conn_t *c, const char *host, const char *port)
 
     mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->ctr_drbg);
+    mbedtls_ssl_conf_read_timeout(&c->conf, 15000);
 
     int cas = load_system_cas(&c->cacert);
     if (cas == 0) {
