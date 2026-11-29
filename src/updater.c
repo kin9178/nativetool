@@ -1,0 +1,817 @@
+/*
+ * updater.c —— 纯 C 的 HTTPS 自更新
+ *
+ * 不依赖 curl / wget / APK / Java：内置 mbedTLS，直接对 GitHub 发起 HTTPS 请求。
+ * 证书信任链从 Android 系统的 /system/etc/security/cacerts 读取。
+ *
+ * 清单格式（纯文本，一行一个 key=value）：
+ *
+ *   version=1.1.0
+ *   arm64-v8a.url=https://github.com/owner/repo/releases/download/v1.1.0/nativetool-arm64-v8a
+ *   arm64-v8a.sha256=<64 位十六进制>
+ *   ...（每个 ABI 一组）
+ *
+ * 更新流程：取清单 → 比版本 → 下载到 <自身>.new.<pid> → 校验 SHA-256 与
+ * ELF 机器类型 → chmod 0755 → rename() 原子覆盖自身。
+ */
+#define _GNU_SOURCE
+
+#include "updater.h"
+#include "version.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/error.h"
+#include "mbedtls/net_sockets.h"
+#include "mbedtls/sha256.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/x509_crt.h"
+
+#ifndef NT_MANIFEST_URL
+#define NT_MANIFEST_URL ""
+#endif
+
+#define MAX_REDIRECT 5
+#define MANIFEST_MAX (256 * 1024)
+
+static const char *g_prog = "nativetool";
+
+void updater_set_prog(const char *name)
+{
+    if (name && *name)
+        g_prog = name;
+}
+
+/* ------------------------------------------------------------------ */
+/* 小工具                                                              */
+/* ------------------------------------------------------------------ */
+
+static void tls_error(const char *what, int ret)
+{
+    char msg[256];
+    mbedtls_strerror(ret, msg, sizeof msg);
+    fprintf(stderr, "%s: %s: %s (-0x%04x)\n", g_prog, what, msg, (unsigned)-ret);
+}
+
+static char *trim(char *s)
+{
+    while (*s == ' ' || *s == '\t')
+        s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        *--e = '\0';
+    return s;
+}
+
+static int parse_url(const char *url, char *host, size_t hcap,
+                     char *port, size_t pcap, char *path, size_t pathcap)
+{
+    if (strncmp(url, "https://", 8) != 0) {
+        fprintf(stderr, "%s: 只支持 https:// 地址: %s\n", g_prog, url);
+        return -1;
+    }
+    const char *p = url + 8;
+    const char *slash = strchr(p, '/');
+    const char *hostend = slash ? slash : p + strlen(p);
+    const char *colon = memchr(p, ':', (size_t)(hostend - p));
+
+    size_t hlen = colon ? (size_t)(colon - p) : (size_t)(hostend - p);
+    if (hlen == 0 || hlen >= hcap)
+        return -1;
+    memcpy(host, p, hlen);
+    host[hlen] = '\0';
+
+    if (colon) {
+        size_t plen = (size_t)(hostend - colon - 1);
+        if (plen == 0 || plen >= pcap)
+            return -1;
+        memcpy(port, colon + 1, plen);
+        port[plen] = '\0';
+    } else {
+        snprintf(port, pcap, "443");
+    }
+
+    snprintf(path, pathcap, "%s", slash ? slash : "/");
+    return 0;
+}
+
+/* 把 Location 解析成绝对地址 */
+static void resolve_url(const char *base, const char *loc, char *out, size_t cap)
+{
+    if (!strncmp(loc, "https://", 8) || !strncmp(loc, "http://", 7)) {
+        snprintf(out, cap, "%s", loc);
+        return;
+    }
+
+    const char *p = base + 8;
+    const char *slash = strchr(p, '/');
+    size_t origin_len = slash ? (size_t)(slash - base) : strlen(base);
+
+    if (loc[0] == '/') {
+        snprintf(out, cap, "%.*s%s", (int)origin_len, base, loc);
+        return;
+    }
+
+    /* 相对路径：取 base 所在目录 */
+    if (slash) {
+        const char *last = strrchr(slash, '/');
+        if (last) {
+            snprintf(out, cap, "%.*s/%s", (int)(last - base), base, loc);
+            return;
+        }
+    }
+    snprintf(out, cap, "%.*s/%s", (int)origin_len, base, loc);
+}
+
+static int cmp_version(const char *a, const char *b)
+{
+    while (*a || *b) {
+        char *ea = NULL, *eb = NULL;
+        long va = strtol(a, &ea, 10);
+        long vb = strtol(b, &eb, 10);
+
+        if (va != vb)
+            return va < vb ? -1 : 1;
+
+        a = (ea && *ea == '.') ? ea + 1 : (ea ? ea : a + strlen(a));
+        b = (eb && *eb == '.') ? eb + 1 : (eb ? eb : b + strlen(b));
+
+        if (!*a && !*b)
+            break;
+        if (!*a || !*b)
+            return *a ? 1 : -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 连接：TCP + TLS，CA 来自系统                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    mbedtls_net_context net;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_x509_crt cacert;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+
+    unsigned char buf[8192];
+    size_t pos, len;
+    int eof;
+    int inited;
+} conn_t;
+
+static int load_system_cas(mbedtls_x509_crt *chain)
+{
+    static const char *const dirs[] = {
+        "/apex/com.android.conscrypt/cacerts", /* Android 14+ */
+        "/system/etc/security/cacerts",        /* 旧版本 */
+    };
+    int loaded = 0;
+    char path[512];
+
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        DIR *d = opendir(dirs[i]);
+        if (!d)
+            continue;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.')
+                continue;
+            snprintf(path, sizeof path, "%s/%s", dirs[i], e->d_name);
+            if (mbedtls_x509_crt_parse_file(chain, path) == 0)
+                loaded++;
+        }
+        closedir(d);
+    }
+    return loaded;
+}
+
+static void conn_close(conn_t *c)
+{
+    if (!c->inited)
+        return;
+    mbedtls_ssl_close_notify(&c->ssl);
+    mbedtls_net_free(&c->net);
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->conf);
+    mbedtls_x509_crt_free(&c->cacert);
+    mbedtls_ctr_drbg_free(&c->ctr_drbg);
+    mbedtls_entropy_free(&c->entropy);
+    c->inited = 0;
+}
+
+static int conn_open(conn_t *c, const char *host, const char *port)
+{
+    int ret;
+
+    memset(c, 0, sizeof *c);
+    mbedtls_net_init(&c->net);
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->conf);
+    mbedtls_x509_crt_init(&c->cacert);
+    mbedtls_entropy_init(&c->entropy);
+    mbedtls_ctr_drbg_init(&c->ctr_drbg);
+    c->inited = 1;
+
+    ret = mbedtls_ctr_drbg_seed(&c->ctr_drbg, mbedtls_entropy_func, &c->entropy,
+                                (const unsigned char *)"nativetool-update", 17);
+    if (ret != 0) {
+        tls_error("ctr_drbg_seed", ret);
+        goto fail;
+    }
+
+    ret = mbedtls_net_connect(&c->net, host, port, MBEDTLS_NET_PROTO_TCP);
+    if (ret != 0) {
+        tls_error(host, ret);
+        goto fail;
+    }
+
+    ret = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
+                                      MBEDTLS_SSL_TRANSPORT_STREAM,
+                                      MBEDTLS_SSL_PRESET_DEFAULT);
+    if (ret != 0) {
+        tls_error("ssl_config_defaults", ret);
+        goto fail;
+    }
+
+    mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->ctr_drbg);
+
+    int cas = load_system_cas(&c->cacert);
+    if (cas == 0) {
+        fprintf(stderr, "%s: 没读到系统 CA 证书，无法校验证书\n", g_prog);
+        goto fail;
+    }
+    mbedtls_ssl_conf_ca_chain(&c->conf, &c->cacert, NULL);
+
+    ret = mbedtls_ssl_setup(&c->ssl, &c->conf);
+    if (ret != 0) {
+        tls_error("ssl_setup", ret);
+        goto fail;
+    }
+    mbedtls_ssl_set_hostname(&c->ssl, host);
+    mbedtls_ssl_set_bio(&c->ssl, &c->net, mbedtls_net_send, mbedtls_net_recv, NULL);
+
+    while ((ret = mbedtls_ssl_handshake(&c->ssl)) != 0) {
+        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            tls_error("TLS 握手失败", ret);
+            goto fail;
+        }
+    }
+    return 0;
+
+fail:
+    conn_close(c);
+    return -1;
+}
+
+static ssize_t br_fill(conn_t *c)
+{
+    int ret;
+    do {
+        ret = mbedtls_ssl_read(&c->ssl, c->buf, sizeof c->buf);
+    } while (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+
+    if (ret <= 0) {
+        c->eof = 1;
+        return -1;
+    }
+    c->pos = 0;
+    c->len = (size_t)ret;
+    return ret;
+}
+
+static int br_getc(conn_t *c)
+{
+    if (c->pos >= c->len && br_fill(c) < 0)
+        return -1;
+    return c->buf[c->pos++];
+}
+
+static ssize_t br_read(conn_t *c, unsigned char *out, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        if (c->pos >= c->len && br_fill(c) < 0)
+            break;
+        size_t avail = c->len - c->pos;
+        size_t take = (n - got) < avail ? (n - got) : avail;
+        memcpy(out + got, c->buf + c->pos, take);
+        c->pos += take;
+        got += take;
+    }
+    return (ssize_t)got;
+}
+
+static int br_readline(conn_t *c, char *line, size_t cap)
+{
+    size_t i = 0;
+    int ch;
+    while ((ch = br_getc(c)) >= 0) {
+        if (ch == '\n') {
+            if (i > 0 && line[i - 1] == '\r')
+                i--;
+            line[i] = '\0';
+            return 0;
+        }
+        if (i + 1 < cap)
+            line[i++] = (char)ch;
+    }
+    line[i] = '\0';
+    return i > 0 ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP                                                                */
+/* ------------------------------------------------------------------ */
+
+typedef int (*sink_fn)(void *ctx, const void *data, size_t len);
+
+static int read_chunked(conn_t *c, sink_fn sink, void *ctx)
+{
+    unsigned char buf[8192];
+    char line[128];
+
+    for (;;) {
+        if (br_readline(c, line, sizeof line) != 0)
+            return -1;
+        char *semi = strchr(line, ';');
+        if (semi)
+            *semi = '\0';
+        char *s = trim(line);
+        if (!*s)
+            continue;
+
+        unsigned long n = strtoul(s, NULL, 16);
+        if (n == 0) {
+            /* 吃掉 trailer 直到空行 */
+            while (br_readline(c, line, sizeof line) == 0 && line[0])
+                ;
+            return 0;
+        }
+        while (n > 0) {
+            size_t take = n < sizeof buf ? (size_t)n : sizeof buf;
+            ssize_t got = br_read(c, buf, take);
+            if (got <= 0)
+                return -1;
+            if (sink(ctx, buf, (size_t)got) != 0)
+                return -1;
+            n -= (unsigned long)got;
+        }
+        br_readline(c, line, sizeof line); /* chunk 末尾的 CRLF */
+    }
+}
+
+static int http_fetch(const char *url, sink_fn sink, void *ctx, int depth)
+{
+    if (depth > MAX_REDIRECT) {
+        fprintf(stderr, "%s: 重定向次数过多\n", g_prog);
+        return -1;
+    }
+
+    char host[256], port[8], path[1024];
+    if (parse_url(url, host, sizeof host, port, sizeof port, path, sizeof path) != 0)
+        return -1;
+
+    conn_t c;
+    if (conn_open(&c, host, port) != 0)
+        return -1;
+
+    char req[1600];
+    int n = snprintf(req, sizeof req,
+                     "GET %s HTTP/1.1\r\n"
+                     "Host: %s\r\n"
+                     "User-Agent: nativetool/%s\r\n"
+                     "Accept: */*\r\n"
+                     "Connection: close\r\n\r\n",
+                     path, host, NT_VERSION);
+    size_t off = 0, total = (size_t)n;
+    while (off < total) {
+        int w = mbedtls_ssl_write(&c.ssl, (const unsigned char *)req + off, total - off);
+        if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (w <= 0) {
+            fprintf(stderr, "%s: 发送请求失败\n", g_prog);
+            conn_close(&c);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+
+    char line[1024];
+    if (br_readline(&c, line, sizeof line) != 0) {
+        fprintf(stderr, "%s: 无 HTTP 响应\n", g_prog);
+        conn_close(&c);
+        return -1;
+    }
+
+    int code = 0;
+    if (sscanf(line, "HTTP/%*d.%*d %d", &code) != 1) {
+        fprintf(stderr, "%s: 响应格式异常: %s\n", g_prog, line);
+        conn_close(&c);
+        return -1;
+    }
+
+    long clen = -1;
+    int chunked = 0;
+    char location[1024] = { 0 };
+
+    while (br_readline(&c, line, sizeof line) == 0 && line[0]) {
+        if (!strncasecmp(line, "Content-Length:", 15)) {
+            clen = strtol(line + 15, NULL, 10);
+        } else if (!strncasecmp(line, "Transfer-Encoding:", 18)) {
+            if (strcasestr(line, "chunked"))
+                chunked = 1;
+        } else if (!strncasecmp(line, "Location:", 9)) {
+            snprintf(location, sizeof location, "%s", trim(line + 9));
+        }
+    }
+
+    if (code >= 300 && code < 400 && location[0]) {
+        char next[2048];
+        resolve_url(url, location, next, sizeof next);
+        conn_close(&c);
+        return http_fetch(next, sink, ctx, depth + 1);
+    }
+
+    if (code != 200) {
+        fprintf(stderr, "%s: HTTP %d: %s\n", g_prog, code, url);
+        conn_close(&c);
+        return -1;
+    }
+
+    int rc = 0;
+    if (chunked) {
+        rc = read_chunked(&c, sink, ctx);
+    } else if (clen >= 0) {
+        unsigned char buf[8192];
+        long left = clen;
+        while (left > 0) {
+            size_t take = (size_t)left < sizeof buf ? (size_t)left : sizeof buf;
+            ssize_t got = br_read(&c, buf, take);
+            if (got <= 0) {
+                rc = -1;
+                break;
+            }
+            if (sink(ctx, buf, (size_t)got) != 0) {
+                rc = -1;
+                break;
+            }
+            left -= got;
+        }
+    } else {
+        unsigned char buf[8192];
+        ssize_t got;
+        while ((got = br_read(&c, buf, sizeof buf)) > 0) {
+            if (sink(ctx, buf, (size_t)got) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+    }
+
+    if (rc != 0)
+        fprintf(stderr, "%s: 下载中断: %s\n", g_prog, url);
+    conn_close(&c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* 内存 sink / 文件 sink                                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *data;
+    size_t len, cap;
+} membuf_t;
+
+static int mem_sink(void *ctx, const void *data, size_t len)
+{
+    membuf_t *m = ctx;
+    if (m->len + len + 1 > MANIFEST_MAX)
+        return -1;
+    if (m->len + len + 1 > m->cap) {
+        size_t ncap = m->cap ? m->cap * 2 : 4096;
+        while (ncap < m->len + len + 1)
+            ncap *= 2;
+        char *np = realloc(m->data, ncap);
+        if (!np)
+            return -1;
+        m->data = np;
+        m->cap = ncap;
+    }
+    memcpy(m->data + m->len, data, len);
+    m->len += len;
+    m->data[m->len] = '\0';
+    return 0;
+}
+
+typedef struct {
+    int fd;
+    mbedtls_sha256_context sha;
+} file_sink_t;
+
+static int file_sink(void *ctx, const void *data, size_t len)
+{
+    file_sink_t *f = ctx;
+    mbedtls_sha256_update(&f->sha, (const unsigned char *)data, len);
+
+    const unsigned char *p = data;
+    size_t left = len;
+    while (left > 0) {
+        ssize_t w = write(f->fd, p, left);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        p += w;
+        left -= (size_t)w;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 清单解析                                                            */
+/* ------------------------------------------------------------------ */
+
+static int manifest_get(const char *text, const char *key, char *out, size_t cap)
+{
+    size_t klen = strlen(key);
+    const char *p = text;
+
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+
+        if (len > klen && !strncmp(p, key, klen) && p[klen] == '=') {
+            size_t vlen = len - klen - 1;
+            if (vlen >= cap)
+                vlen = cap - 1;
+            memcpy(out, p + klen + 1, vlen);
+            /* 兼容 CRLF 和行尾空格 */
+            while (vlen > 0 && (out[vlen - 1] == '\r' || out[vlen - 1] == '\n' ||
+                                out[vlen - 1] == ' ' || out[vlen - 1] == '\t'))
+                vlen--;
+            out[vlen] = '\0';
+            return 0;
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* 下载 + 校验 + 替换                                                        */
+/* ------------------------------------------------------------------ */
+
+static int check_elf(const char *path)
+{
+    unsigned char h[20];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, h, sizeof h);
+    close(fd);
+    if (n < 20)
+        return -1;
+    if (memcmp(h, "\x7f" "ELF", 4) != 0) {
+        fprintf(stderr, "%s: 下载内容不是 ELF\n", g_prog);
+        return -1;
+    }
+    /* e_machine 在偏移 18，小端 */
+    unsigned machine = (unsigned)h[18] | ((unsigned)h[19] << 8);
+    static const struct { const char *abi; unsigned machine; } map[] = {
+        { "arm64-v8a", 183 }, { "armeabi-v7a", 40 }, { "x86_64", 62 },
+        { "x86", 3 }, { "riscv64", 243 },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if (!strcmp(map[i].abi, NT_ABI)) {
+            if (machine != map[i].machine) {
+                fprintf(stderr, "%s: ELF 架构不匹配（期望 %s, machine=%u）\n",
+                        g_prog, NT_ABI, machine);
+                return -1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void hex_digest(const unsigned char *d, char *out)
+{
+    static const char *hx = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hx[d[i] >> 4];
+        out[i * 2 + 1] = hx[d[i] & 0xf];
+    }
+    out[64] = '\0';
+}
+
+static int download_verify(const char *url, const char *dest, const char *expect_sha)
+{
+    file_sink_t f;
+    f.fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (f.fd < 0) {
+        fprintf(stderr, "%s: 无法写入 %s: %s\n", g_prog, dest, strerror(errno));
+        return -1;
+    }
+
+    mbedtls_sha256_init(&f.sha);
+    mbedtls_sha256_starts(&f.sha, 0);
+
+    int rc = http_fetch(url, file_sink, &f, 0);
+
+    unsigned char digest[32];
+    char hex[65];
+    mbedtls_sha256_finish(&f.sha, digest);
+    mbedtls_sha256_free(&f.sha);
+
+    if (fsync(f.fd) != 0)
+        rc = -1;
+    if (close(f.fd) != 0)
+        rc = -1;
+
+    if (rc != 0) {
+        unlink(dest);
+        return -1;
+    }
+
+    hex_digest(digest, hex);
+    if (expect_sha && *expect_sha) {
+        char want[65];
+        snprintf(want, sizeof want, "%s", expect_sha);
+        for (char *q = want; *q; q++)
+            *q = (char)((*q >= 'A' && *q <= 'F') ? *q - 'A' + 'a' : *q);
+
+        if (strcmp(hex, want) != 0) {
+            fprintf(stderr, "%s: SHA-256 校验失败\n  期望 %s\n  实际 %s\n",
+                    g_prog, want, hex);
+            unlink(dest);
+            return -1;
+        }
+    } else {
+        printf("   sha256  %s (清单未提供，未校验)\n", hex);
+    }
+
+    if (check_elf(dest) != 0) {
+        unlink(dest);
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 命令入口                                                             */
+/* ------------------------------------------------------------------ */
+
+static const char *manifest_url(void)
+{
+    const char *e = getenv("NATIVETOOL_MANIFEST");
+    if (e && *e)
+        return e;
+    if (NT_MANIFEST_URL[0])
+        return NT_MANIFEST_URL;
+    return NULL;
+}
+
+static void usage_update(void)
+{
+    printf("用法: %s update [--check] [--force]\n\n", g_prog);
+    printf("  --check   只检查版本，不下载\n");
+    printf("  --force   版本相同也重装\n\n");
+    printf("清单地址来源（优先级从高到低）:\n");
+    printf("  1. 环境变量 NATIVETOOL_MANIFEST\n");
+    printf("  2. 编译时 MANIFEST_URL=... 注入\n\n");
+    printf("清单是纯文本:\n");
+    printf("  version=1.1.0\n");
+    printf("  arm64-v8a.url=https://github.com/<owner>/<repo>/releases/latest/download/nativetool-arm64-v8a\n");
+    printf("  arm64-v8a.sha256=<64 位十六进制>\n");
+}
+
+int cmd_update(int argc, char **argv)
+{
+    int check_only = 0, force = 0;
+
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--check"))
+            check_only = 1;
+        else if (!strcmp(argv[i], "--force"))
+            force = 1;
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            usage_update();
+            return 0;
+        } else {
+            fprintf(stderr, "%s: update: 未知参数 %s\n", g_prog, argv[i]);
+            usage_update();
+            return 2;
+        }
+    }
+
+    const char *url = manifest_url();
+    if (!url) {
+        fprintf(stderr, "%s: 没有配置更新清单地址。\n"
+                        "  临时: NATIVETOOL_MANIFEST=https://... %s update\n"
+                        "  永久: MANIFEST_URL=https://... ./build.sh\n", g_prog, g_prog);
+        return 2;
+    }
+
+    printf("当前版本: %s (%s)\n", NT_VERSION, NT_ABI);
+    printf("检查清单: %s\n", url);
+
+    membuf_t mb = { 0 };
+    if (http_fetch(url, mem_sink, &mb, 0) != 0 || !mb.data) {
+        fprintf(stderr, "%s: 拉取清单失败\n", g_prog);
+        free(mb.data);
+        return 1;
+    }
+
+    char latest[64] = { 0 };
+    if (manifest_get(mb.data, "version", latest, sizeof latest) != 0) {
+        fprintf(stderr, "%s: 清单缺少 version=\n", g_prog);
+        free(mb.data);
+        return 1;
+    }
+
+    printf("最新版本: %s\n", latest);
+
+    int newer = cmp_version(latest, NT_VERSION) > 0;
+    if (!newer && !force) {
+        if (cmp_version(latest, NT_VERSION) == 0)
+            printf("已是最新版本。\n");
+        else
+            printf("清单里的版本不比当前新，不降级。（--force 可强制）\n");
+        free(mb.data);
+        return 0;
+    }
+    if (check_only) {
+        printf("有新版本可用。\n");
+        free(mb.data);
+        return 0;
+    }
+
+    char key[64], dl_url[2048], sha[80];
+    snprintf(key, sizeof key, "%s.url", NT_ABI);
+    if (manifest_get(mb.data, key, dl_url, sizeof dl_url) != 0) {
+        snprintf(key, sizeof key, "url");
+        if (manifest_get(mb.data, key, dl_url, sizeof dl_url) != 0) {
+            fprintf(stderr, "%s: 清单里没有 %s.url\n", g_prog, NT_ABI);
+            free(mb.data);
+            return 1;
+        }
+    }
+
+    snprintf(key, sizeof key, "%s.sha256", NT_ABI);
+    if (manifest_get(mb.data, key, sha, sizeof sha) != 0) {
+        snprintf(key, sizeof key, "sha256");
+        if (manifest_get(mb.data, key, sha, sizeof sha) != 0)
+            sha[0] = '\0';
+    }
+    free(mb.data);
+
+    char self[1024];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) {
+        fprintf(stderr, "%s: 读不到 /proc/self/exe\n", g_prog);
+        return 1;
+    }
+    self[n] = '\0';
+
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s.new.%d", self, (int)getpid());
+
+    printf("下载: %s\n", dl_url);
+    if (download_verify(dl_url, tmp, sha) != 0) {
+        unlink(tmp);
+        return 1;
+    }
+
+    if (chmod(tmp, 0755) != 0) {
+        fprintf(stderr, "%s: chmod 失败: %s\n", g_prog, strerror(errno));
+        unlink(tmp);
+        return 1;
+    }
+
+    if (rename(tmp, self) != 0) {
+        fprintf(stderr, "%s: 替换 %s 失败: %s\n", g_prog, self, strerror(errno));
+        unlink(tmp);
+        return 1;
+    }
+
+    printf("已更新: %s -> %s\n", NT_VERSION, latest);
+    printf("下次运行生效（当前进程仍在用旧映像）。\n");
+    return 0;
+}

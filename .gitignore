@@ -1,0 +1,8 @@
+build/
+build-static/
+dist/
+third_party/mbedtls/
+third_party/*.tar.gz
+*.o
+*.a
+*.log
