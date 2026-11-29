@@ -1,187 +1,168 @@
-# nativetool —— 一个会自己更新的 Android ELF 程序
+# nativetool —— 一个会自己更新的 Android ELF
 
-不用 APK、不用 Java、不用 Android Studio。产物就是一个 ELF 可执行文件，
-在手机终端里 `./nativetool` 就能跑；有新版本时它自己从 GitHub 下载并替换自己，
-然后重启成新版。
+不用 APK、不用 Java、不用 Android Studio。两个 ELF，手机终端里 `./nativetool` 就能跑：
+
+| 文件 | 是什么 | 大小 |
+| --- | --- | --- |
+| `nativetool` | **引导器**：公告 → 选节点 → 更新自己 → 取本体 → 内存执行 | ~580 KB（带 TLS） |
+| `nativetool-payload` | **本体**：真正的功能代码，不带任何网络逻辑 | ~12 KB |
+
+本体**从不落盘**：引导器把它下载到内存，校验、解密，再用 `memfd` 直接执行。
+磁盘上只有引导器这一个文件，没有配置、没有缓存、没有版本号文件。
 
 ```
-  nativetool 5.1.0  ·  arm64-v8a
+  nativetool 5.4.0  ·  arm64-v8a
   ────────────────────────────────────────────
-  1  设备信息          2  检查并安装更新
-  3  下载节点          4  版本
-  5  帮助              0  退出
+  ▌ 公告
+  ▌ v5.4.0：引导器只负责取本体，本体只在内存里运行
+
+  · 拉取清单
+  1  直连 GitHub       132 ms
+  2  gh-proxy          204 ms
+  3  ghfast            180 ms
+  4  ghproxy.net        61 ms
+  选择节点 [1-4]（回车 = 4 ghproxy.net，t = 测速）: 4
+  · 下载本体 5.4.0
+   [################----]  78%  9.6/12.1 KB  42.1 KB/s
+  ✓ 本体就绪（12384 字节，内存中）
+
+  1  设备信息          2  版本
+  3  帮助              0  退出
   ────────────────────────────────────────────
-  选择 [0-5，回车 = 1]:
+  选择 [0-3，回车 = 1]:
 ```
 
 ## 30 秒上手
 
 ```bash
-# 电脑上：编出 arm64-v8a 版本（需要 NDK）
-./tools/fetch-mbedtls.sh     # 第一次要拉 mbedTLS（HTTPS 用）
-./build.sh                   # 产物 build/arm64-v8a/nativetool
+# 电脑上：编出两个产物（需要 NDK）
+./tools/fetch-mbedtls.sh     # 第一次要拉 mbedTLS
+TARGET=both ./build.sh       # → build/arm64-v8a/nativetool 和 nativetool-payload
 
-# 推进手机
+# 只推引导器（本体它自己会取）
 adb push build/arm64-v8a/nativetool /data/local/tmp/nativetool
 adb shell chmod 755 /data/local/tmp/nativetool
 adb shell -t /data/local/tmp/nativetool    # -t 给终端，菜单才能交互
 ```
 
-- 手机本机运行：`/data/local/tmp/nativetool`
-- 静态版（不依赖设备 libc）：`STATIC=1 ./build.sh`，产物约 900KB，可直接拷到任何 ABI 匹配的机器
-- 只想要 10KB 的纯业务 demo（不带更新）：`WITH_UPDATE=0 ./build.sh`
+Windows 上双击 `一键运行.bat` 自动找 `adb` 并推送；`测试更新.bat` 会顺带确认
+`/data/local/tmp/.nativetool` **不存在**（本体确实没落盘）。
 
-Windows 上双击 `一键运行.bat` 会自动找 `adb`、推送、进菜单；`测试更新.bat` 跑一遍「看版本 → 更新 → 再版本」。
+## 不带参数时它做什么
 
-## 不带参数时它做什么（顺序固定）
+1. **公告**：拉同目录的 `notice.txt`，左竖线打出来
+2. **选节点**：列出「直连 / gh-proxy / ghfast / ghproxy.net」，手动选，`t` 测速
+3. **自更新**：清单里 `version` 比自身新就下载 → sha256 → ELF 头 → `rename()` → `execv` 自己
+4. **取本体**：`payload.<abi>.enc.url` → 下载 → sha256 → AES-256-CBC 解密 → ELF 头校验
+5. **执行本体**：`memfd_create` → 写入 → `execv("/proc/self/fd/N")`，argv 原样透传
 
-1. **打印公告**：拉 `notice.txt`，有内容就打在左边一条竖线后面
-2. **选节点**：并发测「直连 / gh-proxy / ghfast / ghproxy.net」，把每个的毫秒数排成一列，
-   **由你输入编号挑一个**（回车 = 当前那个），只影响这次运行，不写配置文件
-3. **检查更新**：比清单里的 `version` 和自身 `NT_VERSION`，有新版就下载
-   → sha256 校验 → 校验 ELF 头 → 写 `.new.<pid>` → `rename()` 原子替换 → `execv` 重启成新版
-4. **进菜单**：数字选功能，回车默认「设备信息」
-
-任何一步失败都不影响进菜单，只是把原因打印出来。
-
-## 自更新是怎么做的
-
-一个文件替换自己，靠这几件事：
-
-| 环节 | 做法 |
-| --- | --- |
-| 找到自己 | `/proc/self/exe` 的真实路径（不是 argv[0]） |
-| 下载 | mbedTLS 裸 https，验证书链（系统 CA 目录），支持 302 / chunked |
-| 校验 | 清单里的 `sha256` 和文件实际哈希比对，再确认 ELF magic 与 `e_machine` |
-| 替换 | 写到 `<自己>.new.<pid>` → `chmod 0755` → `rename()` 覆盖原文件 |
-| 生效 | 新映像已在磁盘上，`execv()` 自己，进程换成新版 |
-
-为什么是「写新文件 + rename」而不是直接覆盖正在运行的那个文件：
-Linux 对正在运行的可执行文件返回 `ETXTBSY`。
+任何一步失败都只说原因，不会乱改磁盘。
 
 ## 清单格式（`latest.txt`，纯文本）
 
 ```
-version=5.0.0
+version=5.4.0
 arm64-v8a.url=https://github.com/kin9178/nativetool/releases/latest/download/nativetool-arm64-v8a
-arm64-v8a.sha256=a06f60fa83f57265b02083e5e355c69127eea61d23217fb24f9d7d163b2a1374
+arm64-v8a.sha256=d0fa9d5d…
+
+payload.version=5.4.0
+payload.arm64-v8a.url=https://github.com/kin9178/nativetool/releases/latest/download/nativetool-payload-arm64-v8a
+payload.arm64-v8a.sha256=1263b3a3…
+payload.arm64-v8a.enc.url=https://github.com/kin9178/nativetool/releases/latest/download/nativetool-payload-arm64-v8a.enc
+payload.arm64-v8a.enc.sha256=9cf51904…
 ```
 
-- 用 `text/plain` 而不是 JSON：包里不用带 JSON 解析器
-- `releases/latest/download/<文件名>` 永远指向最新那次 Release，URL 不用变
-- 换仓库/换组织只改 `build.sh` 里的 `MANIFEST_URL` 默认值（或构建时覆盖）
+- 引导器读 `version` + `<abi>.url/.sha256`；本体读 `payload.*`
+- 有 `.enc` 就用密文并解密；没有就退回明文
+- 纯文本而不是 JSON：包里不用带 JSON 解析器
+
+## 本体为什么要加密
+
+防止有人把 `nativetool-payload` 直接拿去执行或静态改。格式是 `IV(16 字节) || AES-256-CBC 密文`，
+密钥编在引导器里（`src/updater.c` 的 `NT_PAYLOAD_KEY`）。
+
+**这只是混淆，不是密码学保护**：拿到引导器二进制就能把密钥抠出来。
 
 ## 下载节点（国内网络）
 
-启动时测速后由你选；菜单 `3` 可以重新测速、重新选。选择只活在当前进程里，不落盘。
+`github.com:443` 在国内常被污染成 Cloudflare 地址，直连超时。4 个节点：
 
-```
-  1  直连 GitHub          42 ms
-  2  gh-proxy            118 ms
-  3  ghfast               64 ms
-  4  ghproxy.net          不通
-  选择节点 [1-4]（回车 = 1 直连 GitHub）:
-```
+| # | 名称 | 地址前缀 |
+| --- | --- | --- |
+| 1 | 直连 GitHub | （空） |
+| 2 | gh-proxy | `https://gh-proxy.com/` |
+| 3 | ghfast | `https://ghfast.top/` |
+| 4 | ghproxy.net | `https://ghproxy.net/` |
 
-| 节点 | 前缀 |
-| --- | --- |
-| 直连 GitHub | 空 |
-| gh-proxy | `https://gh-proxy.com/` |
-| ghfast | `https://ghfast.top/` |
-| ghproxy.net | `https://ghproxy.net/` |
-
-也可用环境变量一次性覆盖清单地址：
-`NATIVETOOL_MANIFEST=https://gh-proxy.com/https://github.com/.../latest.txt ./nativetool`
-
-**安全提醒**：镜像会看到你全部流量；清单和二进制同源时，sha256 等于自己证明自己。
-要防篡改，得把期望哈希写死在代码里（本项目没这么做，因为它本来就是个自更新下载器）。
+选择只影响本次运行，不写文件（`nativetool nodes` 单独进这个界面）。
 
 ## 下载进度
 
-只在终端里画（`isatty(1)`），格式：
-
-```
-  [#####################-----] 52%   6.1 / 11.8 MB   1.84 MB/s  剩  2s
-```
-
-- 有 `Content-Length` 才有百分比，chunked / 压过的响应只显示已下载字节 + 速度
-- 节流 200ms，不会把 `adb shell` 刷爆
-
-## 公告
-
-仓库根目录放一个 `notice.txt`，发版时会被一起传上去；程序每次启动读它并打框。
-没有这个文件就什么都不显示。
+- 一行原地重画：`[######----]  62%  7.3/11.8 KB  1.84 KB/s`
+- 宽度按终端列数自适应；管道 / 重定向时不画
+- 结束时把整行擦掉，后面的输出接着打
 
 ## 文件布局
 
-设备上只推一个文件，运行时也只在原文件旁边临时出现一个 `.new.<pid>`（rename 后即消失）：
-
-```
-/data/local/tmp/nativetool                 # 唯一的文件
-/data/local/tmp/nativetool.new.12345       # 更新瞬间才有，rename 后没了
-```
-
-没有配置目录、没有缓存二进制、没有版本文件。
+| 位置 | 内容 |
+| --- | --- |
+| `/data/local/tmp/nativetool` | 引导器，唯一的常驻文件 |
+| `/data/local/tmp/.nativetool/` | **不应该存在**（内存执行，不留缓存） |
+| 内存 | 本体（`memfd`，进程退出即释放） |
 
 ## 构建
 
 ```bash
-./tools/fetch-mbedtls.sh                 # 首次拉 mbedTLS 3.6.2
-./build.sh                               # 默认 arm64-v8a
-ABIS="arm64-v8a armeabi-v7a x86_64" ./build.sh
-STATIC=1 ./build.sh                      # 静态链接
-WITH_UPDATE=0 ./build.sh                 # 不带 TLS，~10KB
+./build.sh                 # 只编引导器
+TARGET=payload ./build.sh  # 只编本体
+TARGET=both ./build.sh     # 两个都编
+ABIS="arm64-v8a" ./build.sh
+STATIC=1 ./build.sh        # 静态链接（引导器约 900 KB）
+MANIFEST_URL=https://... ./build.sh
 ```
 
-依赖：Android NDK（r21+，clang）。不需要 cmake/make/gradle/java。
+需要 NDK（自动找 `$ANDROID_NDK_HOME`、`/d/Android/NDK`、`$SDK/ndk/*`）。
 
-## 发布（GitHub 当服务器）
+## 发布
 
 ```bash
-GH_REPO=你的名/你的仓库 ./tools/make-release.sh
-# 产出 dist/latest.txt + dist/nativetool-arm64-v8a
-gh release create v5.0.0 dist/* --title "5.0.0" --notes "release 5.0.0"
+GH_REPO=kin9178/nativetool ./tools/make-release.sh
+gh release create v5.4.0 dist/* --title "5.4.0" --notes "..."
 ```
 
-推 tag 也会自动发版（`.github/workflows/release.yml`）：
-`git tag v5.0.1 && git push origin v5.0.1`，GitHub Actions 编译、生成清单、建 Release。
+会打三个文件加清单：`nativetool-<abi>`、`nativetool-payload-<abi>`、`nativetool-payload-<abi>.enc`、`latest.txt`。
+推 tag 后 GitHub Actions 也会自动做同样的事（`.github/workflows/release.yml`）。
 
 ## 命令
 
-| 命令 | 作用 |
+| 命令 | 说明 |
 | --- | --- |
-| （无参数，终端里） | 公告 → 测速 → 检查更新 → 菜单 |
-| `info` | 设备 / 进程信息 |
-| `update [--check]` | 检查并更新自己（`--force` 强制重下） |
-| `nodes` | 下载节点 + 测速 |
-| `cat <文件>` | 按字节输出文件 |
-| `ls [目录]` | 列目录 |
-| `sleep <秒>` | 休眠 |
-| `version` | 版本号 |
-| `help` | 帮助 |
+| `nativetool` | 完整流程（公告 → 节点 → 更新 → 取本体 → 运行） |
+| `nativetool version` | 引导器版本 |
+| `nativetool nodes` | 节点选择 / 测速 |
+| `nativetool update` | 只更新引导器 |
+| `nativetool help` | 帮助 |
+| `nativetool info` | 透传给本体：设备/进程信息 |
+| `nativetool cat <文件>` / `ls` / `sleep` | 透传给本体 |
 
 ## 常见问题
 
-**`Permission denied` / `Bad system call`**
-不要把程序放在 `/sdcard`（那是 `noexec`）。用 `/data/local/tmp` 或应用私有目录。
-Android 10+ 应用沙箱里执行自己下载的文件会被 W^X 拦（`SELinux` / `execve` 返回 `EACCES`），
-这时需要 `/data/local/tmp` 这类可执行目录，或者用 root / Magisk。
+**Q：本体跑完就没了，下次还要再下载？**
+是。只有 12 KB，走镜像通常几十毫秒。换来的是磁盘零残留。
 
-**`连不上 github.com:443`**
-没网或被墙。手机开代理/VPN，或在菜单里选一个能通的镜像节点。
+**Q：离线能用吗？**
+不能。引导器每次启动都要拉清单和本体。
 
-**更新完还是旧版本**
-替换成功但没重启。`update` 之后重新执行一次 `./nativetool` 就是新版（菜单里选 2 会自动重启）。
+**Q：`memfd` 被拦怎么办？**
+Android 10+ 的 W^X 一般允许 `memfd_create` + `execv("/proc/self/fd/N")`；
+如果被 SELinux 拦，引导器会打印 `内存执行被系统拦下`。此时只能退回落盘方案（改代码）。
 
-**`exec format error`**
-ABI 不匹配。手机几乎都是 `arm64-v8a`，老设备是 `armeabi-v7a`。
-
-**升级后在旧文件旁边留了 `.new.<pid>`**
-进程在 rename 前被杀了。手动删掉即可，不影响运行。
+**Q：换仓库怎么做？**
+改 `build.sh` 里的 `MANIFEST_URL` 默认值，或构建时传 `MANIFEST_URL=`。
 
 ## 限制
 
-- 只支持 Android 5.0+（API 21+）；需要 `/data/local/tmp` 可写可执行
-- 更新依赖 GitHub（或镜像）可达；离线时只能用当前版本
-- 没有代码签名校验，只有 sha256（见上面的镜像安全提醒）
-- 首次运行没有「更新自己」的旧版本可用：要让用户从旧版升到新版，旧版得是同一个自更新程序
+- 必须 PIE（Android 5.0+ 拒绝非 PIE 可执行文件）
+- `/sdcard` 是 `noexec`，别在那儿跑
+- 首次运行需要网络（要拉清单和本体）
+- 引导器用系统 CA 校验证书；装了自定义 root CA 的设备也能用

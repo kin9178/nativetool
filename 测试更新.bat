@@ -36,10 +36,13 @@ echo.
 echo [2] 检查并安装更新（进度条会在这步动）
 "%ADB%" shell /data/local/tmp/nativetool update
 echo.
-echo [3] 更新后版本（应该和网上 release 一致）
+echo [3] 磁盘上不该有多余文件（本体只在内存里）
+"%ADB%" shell ls -la /data/local/tmp/.nativetool 2^>^&1 | findstr /i "No such" ^&^& echo   OK: 没有 .nativetool 目录
+echo.
+echo [4] 更新后版本（应该和网上 release 一致）
 "%ADB%" shell /data/local/tmp/nativetool version
 echo.
-echo [4] 进菜单（按 0 退出）
+echo [5] 进菜单（按 0 退出）
 "%ADB%" shell -t /data/local/tmp/nativetool
 pause
 exit /b 0

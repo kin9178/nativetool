@@ -1,14 +1,14 @@
 /*
- * nativetool —— Android 原生 ELF 示例
+ * main.c —— 本体（payload）
  *
- * 不依赖 APK、不依赖 Java：就是一个普通的 C 程序，交叉编译成
- * Android ABI 的可执行文件，由设备端 shell（adb shell / Termux）直接执行。
+ * 这个文件编译出来就是「本体」：一个 11 KB 左右的纯 ELF，没有任何网络代码。
+ * 它自己不知道更新的事——由引导器（nativetool）负责下载、校验、解密，
+ * 然后从内存里直接执行它。
  *
- * 构建： ./build.sh              全部 ABI，动态链接 bionic
- *        STATIC=1 ./build.sh     静态链接（单文件，不依赖设备上的 libc.so）
- * 运行： adb push build/arm64-v8a/nativetool /data/local/tmp/
- *        adb shell chmod 755 /data/local/tmp/nativetool
- *        adb shell /data/local/tmp/nativetool info
+ * 所以本体永远不会在磁盘上留下文件（v5.4.0 起：内存执行，不落盘）。
+ *
+ * 构建： ./build.sh                 （默认编引导器）
+ *        TARGET=payload ./build.sh  （只编本体）
  */
 #define _GNU_SOURCE
 
@@ -25,7 +25,6 @@
 #include <sys/system_properties.h>
 #endif
 
-#include "updater.h"
 #include "ui.h"
 #include "version.h"
 
@@ -175,79 +174,14 @@ static int cmd_sleep(const char *arg)
 static void usage(void)
 {
     printf("用法: %s [命令] [参数]\n\n", g_self);
-    printf("不带参数启动：公告 → 选节点（带测速）→ 检查更新 → 菜单\n\n");
+    printf("本体（由引导器 nativetool 从内存直接执行，不落盘）\n\n");
     printf("命令:\n");
     printf("  info              设备 / 进程信息\n");
-    printf("  update [--check]  检查并更新自己（--force 强制重下）\n");
-    printf("  nodes             下载节点（带测速）\n");
     printf("  cat <文件>        按字节输出文件\n");
     printf("  ls [目录]         列目录\n");
     printf("  sleep <秒>        休眠\n");
     printf("  version           版本号\n");
     printf("  help              本帮助\n");
-}
-
-/* ------------------------------------------------------------------ */
-/* 启动流程 */
-
-static void banner(void)
-{
-    printf("\n  %snativetool%s %s  %s·%s  %s%s%s\n",
-           ui_c(UI_B), ui_c(UI_RST), NT_VERSION,
-           ui_c(UI_DIM), ui_c(UI_RST),
-           ui_c(UI_DIM), NT_ABI, ui_c(UI_RST));
-    ui_rule(44);
-}
-
-static void notice_show(void)
-{
-    char *txt = nt_fetch_notice();
-    if (!txt || !txt[0]) {
-        free(txt);
-        return;
-    }
-
-    size_t n = strlen(txt);
-    while (n > 0 && (txt[n - 1] == '\n' || txt[n - 1] == '\r'))
-        n--;
-
-    printf("\n");
-    size_t i = 0, first = 1;
-    while (i < n) {
-        size_t j = i;
-        while (j < n && txt[j] != '\n')
-            j++;
-        if (first) {
-            printf("  %s▌ 公告%s\n", ui_c(UI_CYA), ui_c(UI_RST));
-            first = 0;
-        }
-        printf("  %s▌%s ", ui_c(UI_CYA), ui_c(UI_RST));
-        fwrite(txt + i, 1, j - i, stdout);
-        printf("\n");
-        i = (j < n) ? j + 1 : j;
-    }
-    free(txt);
-}
-
-/* 更新成功返回 1（调用方负责重启进程） */
-static int update_once(int argc, char **argv)
-{
-    int rc = cmd_update(argc, argv);
-    return (rc == 0 && nt_updated()) ? 1 : 0;
-}
-
-static void restart_self(char **argv)
-{
-    char self[1024];
-
-    if (nt_self_path(self, sizeof self) != 0)
-        return;
-    printf("  %s↻%s 载入新版本...\n", ui_c(UI_DIM), ui_c(UI_RST));
-    fflush(stdout);
-    execv(self, argv);
-
-    fprintf(stderr, "%s: execv(%s) 失败: %s\n", g_self, self, strerror(errno));
-    fprintf(stderr, "  新版本已经在磁盘上了，手动再运行一次即可。\n");
 }
 
 static int cmd_menu(void)
@@ -259,15 +193,12 @@ static int cmd_menu(void)
         ui_rule(44);
         printf("  %s1%s  ", ui_c(UI_CYA), ui_c(UI_RST));
         ui_pad("设备信息", 16);
-        printf("  %s2%s  检查并安装更新\n", ui_c(UI_CYA), ui_c(UI_RST));
+        printf("  %s2%s  版本\n", ui_c(UI_CYA), ui_c(UI_RST));
         printf("  %s3%s  ", ui_c(UI_CYA), ui_c(UI_RST));
-        ui_pad("下载节点", 16);
-        printf("  %s4%s  版本\n", ui_c(UI_CYA), ui_c(UI_RST));
-        printf("  %s5%s  ", ui_c(UI_CYA), ui_c(UI_RST));
         ui_pad("帮助", 16);
         printf("  %s0%s  退出\n", ui_c(UI_CYA), ui_c(UI_RST));
         ui_rule(44);
-        printf("  %s选择 [0-5，回车 = 1]:%s ", ui_c(UI_DIM), ui_c(UI_RST));
+        printf("  %s选择 [0-3，回车 = 1]:%s ", ui_c(UI_DIM), ui_c(UI_RST));
         fflush(stdout);
 
         if (!fgets(line, sizeof line, stdin)) {
@@ -279,19 +210,14 @@ static int cmd_menu(void)
 
         if (c == '\0' || c == '\n' || c == '1' || c == 'i') {
             cmd_info();
-        } else if (c == '2' || c == 'u') {
-            if (update_once(0, NULL))
-                return 1;
-        } else if (c == '3' || c == 'n') {
-            nt_pick_node(1);
-        } else if (c == '4' || c == 'v') {
-            printf("  nativetool %s (%s)\n", NT_VERSION, NT_ABI);
-        } else if (c == '5' || c == 'h') {
+        } else if (c == '2' || c == 'v') {
+            printf("  nativetool %s (%s) · 本体\n", NT_VERSION, NT_ABI);
+        } else if (c == '3' || c == 'h') {
             usage();
         } else if (c == '0' || c == 'q' || c == 'Q') {
             return 0;
         } else {
-            printf("  %s只能输入 0-5%s\n", ui_c(UI_RED), ui_c(UI_RST));
+            printf("  %s只能输入 0-3%s\n", ui_c(UI_RED), ui_c(UI_RST));
         }
     }
 }
@@ -300,23 +226,13 @@ int main(int argc, char **argv)
 {
     if (argc > 0 && argv[0] && argv[0][0])
         g_self = argv[0];
-    updater_set_prog(g_self);
 
     if (argc < 2) {
         if (!isatty(STDIN_FILENO)) {
             cmd_info();
             return 0;
         }
-        banner();
-        notice_show();
-        nt_pick_node(1);
-        if (update_once(0, NULL)) {
-            restart_self(argv);
-            return 0;
-        }
-        if (cmd_menu() != 0)
-            restart_self(argv);
-        return 0;
+        return cmd_menu();
     }
 
     const char *cmd = argv[1];
@@ -341,16 +257,8 @@ int main(int argc, char **argv)
         }
         return cmd_sleep(argv[2]);
     }
-    if (!strcmp(cmd, "update")) {
-        int rc = cmd_update(argc - 2, argv + 2);
-        if (rc == 0 && nt_updated())
-            restart_self(argv);          /* 更新完立刻换成新版本 */
-        return rc;
-    }
-    if (!strcmp(cmd, "nodes") || !strcmp(cmd, "--nodes"))
-        return nt_pick_node(1);
-    if (!strcmp(cmd, "version")) {
-        printf("nativetool %s (%s)\n", NT_VERSION, NT_ABI);
+    if (!strcmp(cmd, "version") || !strcmp(cmd, "-v") || !strcmp(cmd, "--version")) {
+        printf("nativetool %s (%s) · 本体\n", NT_VERSION, NT_ABI);
         return 0;
     }
     if (!strcmp(cmd, "help") || !strcmp(cmd, "-h") || !strcmp(cmd, "--help")) {
@@ -358,7 +266,6 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    fprintf(stderr, "%s: 未知命令 '%s'\n\n", g_self, cmd);
-    usage();
+    fprintf(stderr, "%s: 未知命令: %s（用 help 看用法）\n", g_self, cmd);
     return 2;
 }

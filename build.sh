@@ -3,14 +3,16 @@
 # 用 Android NDK 的 clang 交叉编译出独立的 Android ELF 可执行文件。
 # 不需要 gradle、不需要 APK、不需要 Java。
 #
-# 一个产物：
-#   nativetool   就是一个普通 ELF，自己检查/下载/替换自己（~590KB，带 TLS）
+# 两个产物：
+#   nativetool          引导器（~590KB，带 TLS）—— 更新自己 + 取本体 + 内存执行
+#   nativetool-payload  本体（~11KB，无网络代码）—— 由引导器从内存直接执行，不落盘
 #
 # 用法:
-#   ./build.sh                           编译
-#   WITH_UPDATE=0 ./build.sh             不编 TLS（产物 ~10KB，只用于本机验证）
-#   STATIC=1 ./build.sh                  静态链接（单文件，不依赖设备 libc.so）
-#   MANIFEST_URL=https://... ./build.sh  换清单地址
+#   ./build.sh                     只编引导器
+#   TARGET=payload ./build.sh      只编本体
+#   TARGET=both    ./build.sh      两个都编
+#   STATIC=1       ./build.sh      静态链接（引导器也能编，体积会到 ~900KB）
+#   MANIFEST_URL=https://... ./build.sh   换清单地址（只影响引导器）
 #   ABIS="arm64-v8a" ./build.sh  API=24 ./build.sh  FORCE=1 ./build.sh
 #
 set -euo pipefail
@@ -22,21 +24,19 @@ OUT="${OUT:-build}"
 API="${API:-21}"
 ABIS="${ABIS:-arm64-v8a}"
 STATIC="${STATIC:-0}"
-WITH_UPDATE="${WITH_UPDATE:-1}"
+TARGET="${TARGET:-launcher}"
+
 # 默认清单地址编进引导器：设备上直接跑就有更新源，不用设环境变量。
 # 换仓库时改这里，或构建时 MANIFEST_URL=https://... ./build.sh 覆盖。
 MANIFEST_URL="${MANIFEST_URL:-https://github.com/kin9178/nativetool/releases/latest/download/latest.txt}"
 DQ='"'
 
-DEFAULT_NAME=nativetool
-SRCS_BASE=(src/main.c)
-NAME="${NAME:-$DEFAULT_NAME}"
-
-if [ "$WITH_UPDATE" = 1 ]; then
-    WANT_TLS=1
-else
-    WANT_TLS=0
-fi
+case "$TARGET" in
+    launcher) TARGETS="launcher" ;;
+    payload)  TARGETS="payload" ;;
+    both)     TARGETS="launcher payload" ;;
+    *) echo "错误: TARGET 只能是 launcher / payload / both（当前: $TARGET）" >&2; exit 2 ;;
+esac
 
 # ---------- 找 NDK ----------
 find_ndk() {
@@ -75,11 +75,13 @@ READELF="$BIN/llvm-readelf$EXT"
 
 [ -x "$CLANG" ] || { echo "错误: 找不到 $CLANG" >&2; exit 1; }
 
-if [ "$WANT_TLS" = 1 ] && [ ! -d third_party/mbedtls/library ]; then
-    echo "错误: 缺少 third_party/mbedtls（更新功能依赖它）。" >&2
-    echo "  修复: tools/fetch-mbedtls.sh   或   WITH_UPDATE=0 ./build.sh" >&2
-    exit 1
-fi
+case "$TARGETS" in *launcher*)
+    if [ ! -d third_party/mbedtls/library ]; then
+        echo "错误: 缺少 third_party/mbedtls（引导器需要它做 HTTPS）。" >&2
+        echo "  修复: tools/fetch-mbedtls.sh   或   TARGET=payload ./build.sh" >&2
+        exit 1
+    fi
+;; esac
 
 triple_for() {
     case "$1" in
@@ -114,13 +116,11 @@ build_mbed() {
     "$AR" rcs "$objdir/libmbedtls.a" "$objdir"/*.o
 }
 
-echo "产物  : $NAME"
+echo "产物  : $TARGETS"
 echo "NDK   : $NDK"
 echo "clang : $($CLANG --version | head -n1)"
-echo "模式  : $([ "$STATIC" = 1 ] && echo '静态链接' || echo '动态链接 bionic')，TLS $([ "$WANT_TLS" = 1 ] && echo 开 || echo 关)"
-if [ -n "${MANIFEST_URL:-}" ]; then
-    echo "清单  : $MANIFEST_URL"
-fi
+echo "模式  : $([ "$STATIC" = 1 ] && echo '静态链接' || echo '动态链接 bionic')"
+echo "清单  : $MANIFEST_URL"
 echo
 
 mkdir -p "$OUT"
@@ -135,48 +135,57 @@ for ABI in $ABIS; do
     DEST="$OUT/$ABI"
     mkdir -p "$DEST"
 
-    COMMON=(-O2 -g0 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations
-            -ffunction-sections -fdata-sections -D_FORTIFY_SOURCE=2)
+    for T in $TARGETS; do
+        if [ "$T" = launcher ]; then
+            NAME="nativetool"
+            SRCS=(src/launcher.c)
+            NEED_TLS=1
+        else
+            NAME="nativetool-payload"
+            SRCS=(src/main.c)
+            NEED_TLS=0
+        fi
 
-    DEFS=()
-    if [ -n "${MANIFEST_URL:-}" ]; then
-        DEFS+=("-DNT_MANIFEST_URL=${DQ}${MANIFEST_URL}${DQ}")
-    fi
+        COMMON=(-O2 -g0 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations
+                -ffunction-sections -fdata-sections -D_FORTIFY_SOURCE=2)
 
-    INCLUDES=()
-    if [ "$WANT_TLS" = 1 ]; then
-        INCLUDES+=("-Ithird_party/mbedtls/include")
-    fi
+        DEFS=()
+        INCLUDES=()
+        EXTRA_LINK=()
 
-    if [ "$STATIC" = 1 ]; then
-        FLAGS=("${COMMON[@]}" -static -no-pie)
-        LINK=(-static -no-pie -Wl,--gc-sections)
-    else
-        FLAGS=("${COMMON[@]}" -fPIE)
-        LINK=(-fPIE -pie -Wl,--gc-sections)
-    fi
+        if [ "$NEED_TLS" = 1 ]; then
+            DEFS+=("-DNT_MANIFEST_URL=${DQ}${MANIFEST_URL}${DQ}")
+            INCLUDES+=("-Ithird_party/mbedtls/include")
+            OBJDIR="$OUT/obj/$ABI"
+            if [ "${FORCE:-0}" = 1 ]; then rm -rf "$OBJDIR"; fi
+            build_mbed "$TRIPLE" "$OBJDIR"
+            SRCS+=(src/updater.c)
+            EXTRA_LINK+=("$OBJDIR/libmbedtls.a" -lm)
+        fi
 
-    printf '>> %-12s %s\n' "$ABI" "$TRIPLE"
+        if [ "$STATIC" = 1 ]; then
+            FLAGS=("${COMMON[@]}" -static -no-pie)
+            LINK=(-static -no-pie -Wl,--gc-sections)
+        else
+            FLAGS=("${COMMON[@]}" -fPIE)
+            LINK=(-fPIE -pie -Wl,--gc-sections)
+        fi
 
-    SRCS=("${SRCS_BASE[@]}")
-    EXTRA_LINK=()
-    if [ "$WANT_TLS" = 1 ]; then
-        OBJDIR="$OUT/obj/$ABI"
-        if [ "${FORCE:-0}" = 1 ]; then rm -rf "$OBJDIR"; fi
-        build_mbed "$TRIPLE" "$OBJDIR"
-        SRCS+=("src/updater.c")
-        EXTRA_LINK+=("$OBJDIR/libmbedtls.a" -lm)
-    fi
+        printf '>> %-12s %-18s %s\n' "$ABI" "$NAME" "$TRIPLE"
 
-    "$CLANG" --target="$TRIPLE" "${FLAGS[@]}" "${DEFS[@]}" "${INCLUDES[@]}" "${LINK[@]}" \
-        -o "$DEST/$NAME" "${SRCS[@]}" "${EXTRA_LINK[@]}"
+        "$CLANG" --target="$TRIPLE" "${FLAGS[@]}" "${DEFS[@]}" "${INCLUDES[@]}" "${LINK[@]}" \
+            -o "$DEST/$NAME" "${SRCS[@]}" "${EXTRA_LINK[@]}"
 
-    "$STRIP" --strip-all "$DEST/$NAME" 2>/dev/null || true
+        "$STRIP" --strip-all "$DEST/$NAME" 2>/dev/null || true
 
-    SIZE=$(wc -c < "$DEST/$NAME" | tr -d ' ')
-    echo "   -> $DEST/$NAME  (${SIZE} 字节)"
+        SIZE=$(wc -c < "$DEST/$NAME" | tr -d ' ')
+        echo "   -> $DEST/$NAME  (${SIZE} 字节)"
+    done
 done
 
 echo
 echo "完成。检查 ELF 头:"
-"$READELF" -h "$OUT/arm64-v8a/$NAME" 2>/dev/null | sed -n '1,8p' || true
+for T in $TARGETS; do
+    if [ "$T" = launcher ]; then N=nativetool; else N=nativetool-payload; fi
+    [ -f "$OUT/arm64-v8a/$N" ] && "$READELF" -h "$OUT/arm64-v8a/$N" 2>/dev/null | sed -n '1,6p'
+done
