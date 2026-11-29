@@ -28,8 +28,6 @@ PAYLOAD_VERSION="$(sed -n 's/^#define NT_VERSION "\(.*\)"/\1/p' src/version.h | 
 [ -f payload.version ] && PAYLOAD_VERSION="$(sed -n '1p' payload.version | tr -d '\r')"
 LAUNCHER_VERSION="$(sed -n 's/^#define NT_LAUNCHER_VERSION "\(.*\)"/\1/p' src/launcher.c | head -n1)"
 TAG="${TAG:-v$PAYLOAD_VERSION}"
-MIN_VERSION="$(sed -n 's/^min\.version=//p' policy.txt 2>/dev/null | head -n1)"
-MIN_VERSION="${MIN_VERSION:-$PAYLOAD_VERSION}"
 
 [ -n "$PAYLOAD_VERSION" ] || { echo "读不到 src/version.h 里的 NT_VERSION" >&2; exit 1; }
 [ -n "$LAUNCHER_VERSION" ] || { echo "读不到 src/launcher.c 里的 NT_LAUNCHER_VERSION" >&2; exit 1; }
@@ -97,7 +95,7 @@ for ABI in $ABIS; do
         B_SUM=""
     elif command -v node >/dev/null 2>&1; then
         node tools/build-bundle.js "dist/$P_NAME" "dist/$B_NAME" \
-            "$PAYLOAD_VERSION" "$LAUNCHER_VERSION" "$MIN_VERSION" \
+            "$PAYLOAD_VERSION" "$LAUNCHER_VERSION" "" \
             "$( [ -f notice.txt ] && echo notice.txt || echo /dev/null )" ""
     else
         echo "缺少 node，没法打包单文件" >&2; exit 1
@@ -123,7 +121,6 @@ for ABI in $ABIS; do
             echo "bundle.$ABI.url=$BASE/$B_NAME"
             echo "bundle.$ABI.sha256=$B_SUM"
         fi
-        echo "min.version=$MIN_VERSION"
     } >> "$MANIFEST"
 
     printf '  %-12s 引导器 %7s B  %s\n' "$ABI" "$(wc -c < "$L_SRC" | tr -d ' ')" "$L_SUM"
@@ -133,15 +130,6 @@ for ABI in $ABIS; do
     fi
 done
 
-if [ -f policy.txt ]; then
-    while IFS= read -r line; do
-        case "$line" in
-            ""|"#"*) continue ;;
-            *=*) echo "$line" >> "$MANIFEST" ;;
-        esac
-    done < policy.txt
-    echo "策略  已并入清单（$(grep -cvE '^\s*(#|$)' policy.txt) 行）"
-fi
 
 if [ -f notice.txt ]; then
     cp notice.txt dist/notice.txt

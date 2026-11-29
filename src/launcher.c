@@ -21,7 +21,7 @@
  *   NTB1\n
  *   payload.version=4.0.0\n
  *   launcher.version=3.0.0\n
- *   min.version=3.0.0\n
+ *   min.version=（空，保留字段）
  *   payload.len=11504\n
  *   payload.sha256=<64 hex>\n      ← 解密后明文的 sha256
  *   notice.len=230\n
@@ -215,7 +215,7 @@ static int bundle_rewrite_mirror(const char *prefix)
                       "notice.len=%zu\n"
                       "mirror=%s\n"
                       "\n",
-                      b.pver, b.lver, b.minv, b.plen, b.psha, b.nlen, prefix ? prefix : "");
+                      b.pver, b.lver, "", b.plen, b.psha, b.nlen, prefix ? prefix : "");
     if (hl <= 0) { bundle_free(&b); return -1; }
 
     char tmp[1500];
@@ -524,12 +524,8 @@ int main(int argc, char **argv)
     /* ---------- [5] 本体 ---------- */
     char want[64];
     nt_manifest_get(mb, "payload.version", want, sizeof want);
-    char minv[64];
-    nt_manifest_get(mb, "min.version", minv, sizeof minv);
-
     int need = force || !have;
     if (have && want[0] && nt_cmp_version(b.pver, want) > 0) need = 1;
-    if (have && minv[0] && nt_cmp_version(b.pver, minv) < 0) need = 1;
 
     if (!need) {
         printf("  本体 %s 已是最新，直接运行\n", have ? b.pver : "?");

@@ -1,2 +1,0 @@
-# 更新策略，会被 tools/make-release.sh 追加进 latest.txt
-# min.version 由 make-release.sh 自动写入（等于本次发布的版本）

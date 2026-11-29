@@ -866,7 +866,7 @@ int nt_download_to_mem(const char *url, const char *expect_sha,
 /* 命令入口                                                             */
 /* ------------------------------------------------------------------ */
 
-/* ---- 更新源配置：<程序所在目录>/nativetool.conf ---- */
+/* ---- 更新源：只存在内存里，不落任何配置文件 ---- */
 
 static char g_mirror[512];
 static char g_conf_manifest[1200];
@@ -882,122 +882,12 @@ static ssize_t self_path(char *buf, size_t n)
     return r;
 }
 
-static int self_dir(char *buf, size_t n)
-{
-    char self[1024];
 
-    if (self_path(self, sizeof self) < 0)
-        return -1;
-
-    char *slash = strrchr(self, '/');
-    if (!slash)
-        return -1;
-    *slash = '\0';
-
-    snprintf(buf, n, "%s", self);
-    return 0;
-}
-
-/* 所有状态只放在一个隐藏目录里：<程序目录>/.nativetool/ */
-static int state_dir(char *buf, size_t n)
-{
-    char dir[1024];
-
-    if (self_dir(dir, sizeof dir) != 0)
-        return -1;
-
-    snprintf(buf, n, "%s/" NT_STATE_DIR, dir);
-    return 0;
-}
-
-static int mkdir_p(const char *path)
-{
-    char tmp[1200];
-
-    snprintf(tmp, sizeof tmp, "%s", path);
-
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/')
-            continue;
-        *p = '\0';
-        if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
-            return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
-        return -1;
-    return 0;
-}
-
-/* 读配置：优先 <程序目录>/.nativetool/conf，兼容旧的 nativetool.conf */
-static int conf_read_path(char *buf, size_t n)
-{
-    char state[1200];
-
-    if (state_dir(state, sizeof state) == 0) {
-        snprintf(buf, n, "%s/conf", state);
-        if (access(buf, R_OK) == 0)
-            return 0;
-    }
-
-    char dir[1024];
-    if (self_dir(dir, sizeof dir) == 0) {
-        snprintf(buf, n, "%s/" NT_STATE_DIR "/conf", dir);
-        if (access(buf, R_OK) == 0)
-            return 0;
-        snprintf(buf, n, "%s/nativetool.conf", dir);
-        if (access(buf, R_OK) == 0)
-            return 0;
-    }
-    return -1;
-}
-
-/* 写配置：<程序目录>/.nativetool/conf（按需建目录） */
-static int conf_path(char *buf, size_t n)
-{
-    char state[1200];
-
-    if (state_dir(state, sizeof state) != 0)
-        return -1;
-    if (mkdir_p(state) != 0)
-        return -1;
-
-    snprintf(buf, n, "%s/conf", state);
-    return 0;
-}
 
 static void conf_load(void)
 {
-    if (g_conf_loaded)
-        return;
+    /* 不再有配置文件：更新源只存在内存里（跟随包的 mirror 字段） */
     g_conf_loaded = 1;
-
-    char path[1200];
-    if (conf_read_path(path, sizeof path) != 0)
-        return;
-
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return;
-
-    char line[1400];
-    while (fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\r\n")] = '\0';
-
-        char *p = line;
-        while (*p == ' ' || *p == '\t')
-            p++;
-        if (*p == '#' || !*p)
-            continue;
-
-        if (!strncmp(p, "mirror=", 7))
-            snprintf(g_mirror, sizeof g_mirror, "%s", p + 7);
-        else if (!strncmp(p, "manifest=", 9))
-            snprintf(g_conf_manifest, sizeof g_conf_manifest, "%s", p + 9);
-        else if (!strncmp(p, "mode=", 5))
-            g_conf_mode = !strcmp(p + 5, "cache") ? NT_MODE_CACHE : NT_MODE_CLOUD;
-    }
-    fclose(f);
 }
 
 static int g_persist =
@@ -1014,40 +904,9 @@ void nt_conf_persist_enable(int on)
 
 static int conf_write(const char *mirror, const char *manifest)
 {
-    char path[1200];
-
-    if (!g_persist) {
-        snprintf(g_mirror, sizeof g_mirror, "%s", mirror ? mirror : "");
-        return 0;
-    }
-
-    if (conf_path(path, sizeof path) != 0) {
-        fprintf(stderr, "%s: 找不到程序所在目录，写不了配置\n", g_prog);
-        return 1;
-    }
-
-    FILE *f = fopen(path, "w");
-    if (!f) {
-        fprintf(stderr, "%s: 写不了 %s: %s\n", g_prog, path, strerror(errno));
-        return 1;
-    }
-    fprintf(f, "# nativetool 更新源配置（改完立即生效）\n");
-    fprintf(f, "# mirror= 是下载前缀，例如 https://gh-proxy.com/\n");
-    if (mirror && *mirror)
-        fprintf(f, "mirror=%s\n", mirror);
-    if (manifest && *manifest)
-        fprintf(f, "manifest=%s\n", manifest);
-    fclose(f);
-
-    g_conf_loaded = 0;
     snprintf(g_mirror, sizeof g_mirror, "%s", mirror ? mirror : "");
-    snprintf(g_conf_manifest, sizeof g_conf_manifest, "%s", manifest ? manifest : "");
-
-    printf("\n  已保存: %s\n", path);
-    if (mirror && *mirror)
-        printf("  以后清单从 %s%s 取。\n", mirror, NT_MANIFEST_URL);
-    else
-        printf("  以后直连 github.com。\n");
+    if (manifest)
+        snprintf(g_conf_manifest, sizeof g_conf_manifest, "%s", manifest);
     return 0;
 }
 
