@@ -24,7 +24,7 @@
 #include "version.h"
 #include "updater.h"
 
-#define NT_LAUNCHER_VERSION "1.1.0"
+#define NT_LAUNCHER_VERSION "1.1.1"
 #define NT_PAYLOAD_NAME     "nativetool-payload"
 
 static const char *g_prog = "nativetool";
@@ -352,7 +352,7 @@ int main(int argc, char **argv)
         if (fetch_payload_mem(mb, &buf, &len, ver, sizeof ver) == 0) {
             char **nargv = calloc((size_t)argc + 2, sizeof(char *));
             if (nargv) {
-                nargv[0] = "nativetool-payload";
+                nargv[0] = "nativetool";
                 for (int i = 1; i < argc; i++)
                     nargv[i] = argv[i];
                 nargv[argc] = NULL;
@@ -389,7 +389,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s: 内存不足\n", g_prog);
         return 1;
     }
-    nargv[0] = g_payload;
+    nargv[0] = "nativetool";
     for (int i = 1; i < argc; i++)
         nargv[i] = argv[i];
     nargv[argc] = NULL;
