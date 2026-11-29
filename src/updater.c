@@ -19,6 +19,8 @@
 #include "updater.h"
 #include "version.h"
 
+#define PAYLOAD_MAX (64u << 20)
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -554,6 +556,36 @@ static int file_sink(void *ctx, const void *data, size_t len)
     return 0;
 }
 
+/* ---- 下载到内存（云模式）：既进缓冲区也算 sha256 ---- */
+
+typedef struct {
+    unsigned char *data;
+    size_t len, cap;
+    mbedtls_sha256_context sha;
+} blob_t;
+
+static int blob_sink(void *ctx, const void *data, size_t len)
+{
+    blob_t *b = ctx;
+
+    if (b->len + len > PAYLOAD_MAX)
+        return -1;
+    if (b->len + len > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 65536;
+        while (ncap < b->len + len)
+            ncap *= 2;
+        unsigned char *np = realloc(b->data, ncap);
+        if (!np)
+            return -1;
+        b->data = np;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
+    mbedtls_sha256_update(&b->sha, (const unsigned char *)data, len);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* 清单解析                                                            */
 /* ------------------------------------------------------------------ */
@@ -686,6 +718,56 @@ static int download_verify(const char *url, const char *dest, const char *expect
     return 0;
 }
 
+/* ---- 下载到内存：云模式用，不留文件 ---- */
+
+int nt_download_to_mem(const char *url, const char *expect_sha,
+                       unsigned char **out, size_t *outlen)
+{
+    blob_t b;
+
+    memset(&b, 0, sizeof b);
+
+    mbedtls_sha256_init(&b.sha);
+    mbedtls_sha256_starts(&b.sha, 0);
+
+    int rc = http_fetch(url, blob_sink, &b, 0);
+
+    unsigned char digest[32];
+    char hex[65];
+    mbedtls_sha256_finish(&b.sha, digest);
+    mbedtls_sha256_free(&b.sha);
+
+    if (rc != 0 || !b.data) {
+        free(b.data);
+        return NT_DL_NET;
+    }
+
+    hex_digest(digest, hex);
+
+    if (expect_sha && *expect_sha) {
+        char want[65];
+        snprintf(want, sizeof want, "%s", expect_sha);
+        for (char *q = want; *q; q++)
+            *q = (char)((*q >= 'A' && *q <= 'F') ? *q - 'A' + 'a' : *q);
+
+        if (strcmp(hex, want) != 0) {
+            fprintf(stderr, "%s: SHA-256 校验失败（下载内容不完整或被篡改）\n", g_prog);
+            free(b.data);
+            return NT_DL_SHA;
+        }
+    }
+
+    if (b.len < 4 || memcmp(b.data, "\x7f" "ELF", 4) != 0) {
+        fprintf(stderr, "%s: 下载到的不是 ELF 文件\n", g_prog);
+        free(b.data);
+        return NT_DL_ELF;
+    }
+
+    *out    = b.data;
+    *outlen = b.len;
+    return NT_DL_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* 命令入口                                                             */
 /* ------------------------------------------------------------------ */
@@ -695,6 +777,7 @@ static int download_verify(const char *url, const char *dest, const char *expect
 static char g_mirror[512];
 static char g_conf_manifest[1200];
 static int  g_conf_loaded;
+static int  g_conf_mode = NT_MODE_CLOUD;
 
 static ssize_t self_path(char *buf, size_t n)
 {
@@ -705,7 +788,7 @@ static ssize_t self_path(char *buf, size_t n)
     return r;
 }
 
-static int conf_path(char *buf, size_t n)
+static int self_dir(char *buf, size_t n)
 {
     char self[1024];
 
@@ -717,7 +800,75 @@ static int conf_path(char *buf, size_t n)
         return -1;
     *slash = '\0';
 
-    snprintf(buf, n, "%s/nativetool.conf", self);
+    snprintf(buf, n, "%s", self);
+    return 0;
+}
+
+/* 所有状态只放在一个隐藏目录里：<程序目录>/.nativetool/ */
+static int state_dir(char *buf, size_t n)
+{
+    char dir[1024];
+
+    if (self_dir(dir, sizeof dir) != 0)
+        return -1;
+
+    snprintf(buf, n, "%s/" NT_STATE_DIR, dir);
+    return 0;
+}
+
+static int mkdir_p(const char *path)
+{
+    char tmp[1200];
+
+    snprintf(tmp, sizeof tmp, "%s", path);
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+        *p = '\0';
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+            return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+/* 读配置：优先 <程序目录>/.nativetool/conf，兼容旧的 nativetool.conf */
+static int conf_read_path(char *buf, size_t n)
+{
+    char state[1200];
+
+    if (state_dir(state, sizeof state) == 0) {
+        snprintf(buf, n, "%s/conf", state);
+        if (access(buf, R_OK) == 0)
+            return 0;
+    }
+
+    char dir[1024];
+    if (self_dir(dir, sizeof dir) == 0) {
+        snprintf(buf, n, "%s/" NT_STATE_DIR "/conf", dir);
+        if (access(buf, R_OK) == 0)
+            return 0;
+        snprintf(buf, n, "%s/nativetool.conf", dir);
+        if (access(buf, R_OK) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+/* 写配置：<程序目录>/.nativetool/conf（按需建目录） */
+static int conf_path(char *buf, size_t n)
+{
+    char state[1200];
+
+    if (state_dir(state, sizeof state) != 0)
+        return -1;
+    if (mkdir_p(state) != 0)
+        return -1;
+
+    snprintf(buf, n, "%s/conf", state);
     return 0;
 }
 
@@ -728,7 +879,7 @@ static void conf_load(void)
     g_conf_loaded = 1;
 
     char path[1200];
-    if (conf_path(path, sizeof path) != 0)
+    if (conf_read_path(path, sizeof path) != 0)
         return;
 
     FILE *f = fopen(path, "r");
@@ -749,6 +900,8 @@ static void conf_load(void)
             snprintf(g_mirror, sizeof g_mirror, "%s", p + 7);
         else if (!strncmp(p, "manifest=", 9))
             snprintf(g_conf_manifest, sizeof g_conf_manifest, "%s", p + 9);
+        else if (!strncmp(p, "mode=", 5))
+            g_conf_mode = !strcmp(p + 5, "cache") ? NT_MODE_CACHE : NT_MODE_CLOUD;
     }
     fclose(f);
 }
@@ -1058,4 +1211,10 @@ void nt_apply_mirror(char *url, size_t n)
 int nt_self_path(char *buf, size_t n)
 {
     return self_path(buf, n) > 0 ? 0 : -1;
+}
+
+int nt_conf_mode(void)
+{
+    conf_load();
+    return g_conf_mode;
 }

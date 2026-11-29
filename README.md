@@ -106,46 +106,59 @@ gh release create v1.1.1 dist/* --title 1.1.1 --notes "修了什么"
 
 没有 `gh` 就在网页上 `releases/new`，把 `dist/` 下 4 个文件拖上去。注意 `latest.txt` 名字别改。
 
-## 两种发行形态
+## 运行形态：云取本体，不落地
 
-| | 单文件（1.x） | 引导器 + 本体（2.x，当前） |
+引导器只有**一个文件名** `nativetool`。默认是「云模式」：
+
+```
+启动 → 取清单 → 下载本体到内存（约 11 KB）→ 校验 sha256 → memfd 执行
+```
+
+本体不在磁盘上落地，也没有版本号文件；进程退出、内存释放，**文件系统上什么都不留**。
+
+| | 云模式（默认） | 缓存模式 |
 | --- | --- | --- |
-| 发行文件 | 一个 ~580 KB | 引导器 ~579 KB + 本体 ~11 KB |
-| 改功能要重新发什么 | 整个程序 | 只发本体 |
-| 首次启动 | 直接跑 | 先拉本体（要联网） |
-| 断网能用吗 | 能 | 本体已在本地就能 |
-
-引导器每次启动做四件事：取清单 → 比 `payload.version` → 缺或旧就下载、校验 sha256、原子替换 → `exec` 本体。
-它也能更新自己（看 `launcher.version`），新版本下次启动生效。
+| 每次启动 | 下载 11 KB + TLS 握手 | 直接 exec 本地文件 |
+| 磁盘占用 | 0 | 约 11 KB |
+| 断网 | 起不来 | 能用旧本体 |
+| 适用 | 想保持干净、版本永远最新 | 嫌启动慢、网络不稳 |
 
 设备上的布局：
 
 ```
-/data/local/tmp/nativetool                  引导器（唯一需要手动推的文件）
-/data/local/tmp/nativetool-payload          本体（引导器下载的）
-/data/local/tmp/nativetool.payload.version  本体版本号（引导器写）
-/data/local/tmp/nativetool.conf             镜像 / 清单配置
+/data/local/tmp/nativetool             引导器（唯一需要手动推的文件）
+/data/local/tmp/.nativetool/conf       可选，只有你换过镜像/改过模式才会有
+/data/local/tmp/.nativetool/payload    只有缓存模式才有
 ```
 
 ```bash
-nativetool              # 装好就启动本体（第一次会自动下载）
-nativetool --update     # 只检查更新，不启动
-nativetool --version    # 看引导器和本体各自的版本
+nativetool              # 云取本体然后跑（第一次就要联网）
+nativetool --cache      # 这次改用缓存模式（顺手把本体缓存下来）
+nativetool --update     # 只验证云端本体可下载、校验通过，不启动
+nativetool --version    # 看引导器版本和当前模式
 nativetool info         # 参数原样传给本体
 ```
 
-清单里同时有两组键：
+切成缓存模式是持久的，写进 `.nativetool/conf`：
+
+```bash
+echo "mode=cache" >> /data/local/tmp/.nativetool/conf
+```
+
+清单里两组键：
 
 ```
-payload.version=2.0.0
+payload.version=2.1.0
 payload.arm64-v8a.url=.../nativetool-payload-arm64-v8a
 payload.arm64-v8a.sha256=...
-launcher.version=1.0.0
+launcher.version=1.1.0
 launcher.arm64-v8a.url=.../nativetool-launcher-arm64-v8a
 launcher.arm64-v8a.sha256=...
 ```
 
-另外保留了 `version=` / `<abi>.url=` 两行旧格式，好让 1.x 的旧程序能直接升上来。
+唯一还会写盘的两处：引导器自己的新版本（替换正在跑的 `nativetool`，下次启动生效），以及你主动开了缓存模式。
+
+> memfd 执行在个别设备/系统版本上可能被 SELinux 拦（W^X）。真被拦了引导器会打一行「内存执行被拦」，自动退回缓存模式，不影响使用。
 
 ## 设备上更新
 

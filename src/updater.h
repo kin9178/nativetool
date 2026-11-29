@@ -3,6 +3,19 @@
 
 #include <stddef.h>
 
+/* 所有状态都放在这个隐藏目录里，不往别处写 */
+#define NT_STATE_DIR ".nativetool"
+
+/* 云模式 / 缓存模式 */
+#define NT_MODE_CLOUD 0
+#define NT_MODE_CACHE 1
+
+/* nt_download_to_mem 的返回值 */
+#define NT_DL_OK   0
+#define NT_DL_NET  (-1)
+#define NT_DL_SHA  (-2)
+#define NT_DL_ELF  (-3)
+
 /* 处理 "update" 子命令：检查 / 下载 / 校验 / 原子替换自身 */
 int cmd_update(int argc, char **argv);
 
@@ -31,6 +44,13 @@ const char *nt_manifest_url(void);
 
 /* 按配置的镜像前缀改写下载地址 */
 void nt_apply_mirror(char *url, size_t n);
+
+/* 下载到内存并校验 sha256 + ELF 头（云模式用） */
+int nt_download_to_mem(const char *url, const char *expect_sha,
+                       unsigned char **out, size_t *outlen);
+
+/* 当前模式：NT_MODE_CLOUD / NT_MODE_CACHE */
+int nt_conf_mode(void);
 
 /* 取自身路径（/proc/self/exe），成功返回 0 */
 int nt_self_path(char *buf, size_t n);
